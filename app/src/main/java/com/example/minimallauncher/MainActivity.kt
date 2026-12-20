@@ -14,9 +14,17 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Process
 import android.os.SystemClock
+import android.app.role.RoleManager
+import android.content.ContentValues
+import android.os.Environment
 import android.os.UserHandle
 import android.os.UserManager
+import android.provider.MediaStore
+import android.provider.Settings
 import android.provider.Telephony
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import java.io.File
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import android.view.KeyEvent
@@ -66,6 +74,7 @@ import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Email
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -83,7 +92,17 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.text.input.ImeAction
+import java.time.LocalTime
+import androidx.compose.ui.platform.LocalLifecycleOwner
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -155,11 +174,31 @@ data class WellnessPopupData(
     val bullets: List<String>
 )
 
+var globalLauncherContext: Context? = null
+
 class MainActivity : ComponentActivity() {
+    private val openHubTrigger = mutableIntStateOf(0)
+
+    private fun isHubAliasIntent(intent: Intent?): Boolean {
+        val cls = intent?.component?.className ?: ""
+        return cls.endsWith("HubActivity") || (intent?.getBooleanExtra("OPEN_HUB", false) == true)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (isHubAliasIntent(intent)) {
+            openHubTrigger.intValue += 1
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        globalLauncherContext = applicationContext
         window.statusBarColor = android.graphics.Color.BLACK
         window.navigationBarColor = android.graphics.Color.BLACK
+
+        val launchedFromHubIcon = isHubAliasIntent(intent)
 
         setContent {
             MaterialTheme(colorScheme = darkColorScheme()) {
@@ -167,7 +206,22 @@ class MainActivity : ComponentActivity() {
                     modifier = Modifier.fillMaxSize(),
                     color = Color.Black
                 ) {
-                    LauncherScreen(activity = this)
+                    var showSplash by remember { mutableStateOf(!launchedFromHubIcon) }
+                    LaunchedEffect(Unit) {
+                        if (showSplash) {
+                            delay(850L)
+                            showSplash = false
+                        }
+                    }
+                    if (showSplash) {
+                        MinimalSplashScreen()
+                    } else {
+                        LauncherScreen(
+                            activity = this,
+                            startInHub = launchedFromHubIcon,
+                            hubTriggerCount = openHubTrigger.intValue
+                        )
+                    }
                 }
             }
         }
@@ -176,7 +230,11 @@ class MainActivity : ComponentActivity() {
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-fun LauncherScreen(activity: Activity) {
+fun LauncherScreen(
+    activity: Activity,
+    startInHub: Boolean = false,
+    hubTriggerCount: Int = 0
+) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val prefs = remember { context.getSharedPreferences("launcher_prefs_v4", Context.MODE_PRIVATE) }
@@ -188,7 +246,12 @@ fun LauncherScreen(activity: Activity) {
     var customAppPkg by remember { mutableStateOf(prefs.getString("custom_app_pkg", null)) }
     var customAppClass by remember { mutableStateOf(prefs.getString("custom_app_class", null)) }
     var customAppSerial by remember { mutableLongStateOf(prefs.getLong("custom_app_serial", -1L)) }
-    var showMusicPlayer by remember { mutableStateOf(false) }
+    var showMusicPlayer by remember { mutableStateOf(prefs.getBoolean("cfg_show_music", false)) }
+    var showChartsWidget by remember { mutableStateOf(prefs.getBoolean("cfg_show_charts", true)) }
+    var enableWellnessPopups by remember { mutableStateOf(prefs.getBoolean("cfg_wellness_popups", true)) }
+    var enableSwipeQr by remember { mutableStateOf(prefs.getBoolean("cfg_swipe_qr", true)) }
+    var workHoursAutoPriority by remember { mutableStateOf(prefs.getBoolean("cfg_work_hours_priority", true)) }
+    var focusDurationMins by remember { mutableIntStateOf(prefs.getInt("cfg_focus_mins", 20)) }
 
     // Switchable Home View Mode: "TASKS" vs "TIMELINE"
     var homeViewMode by remember { mutableStateOf("TASKS") }
@@ -196,6 +259,18 @@ fun LauncherScreen(activity: Activity) {
     // Always-Visible Floating App Search Bar State
     var isSearchExpanded by remember { mutableStateOf(false) }
     var quickAppSearchQuery by remember { mutableStateOf("") }
+    val searchFocusRequester = remember { FocusRequester() }
+    val keyboardController = LocalSoftwareKeyboardController.current
+
+    LaunchedEffect(isSearchExpanded) {
+        if (isSearchExpanded) {
+            delay(140L)
+            runCatching { searchFocusRequester.requestFocus() }
+            keyboardController?.show()
+        } else {
+            keyboardController?.hide()
+        }
+    }
 
     var currentJobId by remember { mutableStateOf(prefs.getString("current_job_id", null)) }
     val activeJobItem = remember(todos, currentJobId) {
@@ -206,6 +281,12 @@ fun LauncherScreen(activity: Activity) {
     var isSelectingCustomApp by remember { mutableStateOf(false) }
     var showCompletedModal by remember { mutableStateOf(false) }
     var showAnalyticsModal by remember { mutableStateOf(false) }
+    var showControlCenterModal by remember { mutableStateOf(startInHub) }
+    LaunchedEffect(hubTriggerCount) {
+        if (hubTriggerCount > 0) {
+            showControlCenterModal = true
+        }
+    }
     var showNewItemModal by remember { mutableStateOf(false) }
     var showAddCategoryDialog by remember { mutableStateOf(false) }
     var newCategoryName by remember { mutableStateOf("") }
@@ -354,7 +435,7 @@ fun LauncherScreen(activity: Activity) {
                 nextRandomPopupAtSec = 20 * 60L + Random.nextLong(15, 180)
             }
 
-            if (activelyWorkingNow &&
+            if (enableWellnessPopups && activelyWorkingNow &&
                 continuousWorkSeconds >= (20 * 60L) &&
                 continuousWorkSeconds >= nextRandomPopupAtSec &&
                 activeWellnessPopup == null
@@ -391,6 +472,90 @@ fun LauncherScreen(activity: Activity) {
         }
     }
 
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val reloadAllFromVault: () -> Unit = {
+        if (autoRestoreFromPublicBackup(context, prefs)) {
+            userCategories = loadUserCategories(prefs)
+            todos = loadTodos(prefs, "saved_todos")
+            completedTodos = loadTodos(prefs, "completed_todos")
+            events = loadEvents(prefs)
+            savedWorkSecondsToday = checkAndLoadTodayWorkSeconds(prefs, todayKey)
+            displayedWorkSeconds = savedWorkSecondsToday
+            showMusicPlayer = prefs.getBoolean("cfg_show_music", false)
+            showChartsWidget = prefs.getBoolean("cfg_show_charts", true)
+            enableWellnessPopups = prefs.getBoolean("cfg_wellness_popups", true)
+            enableSwipeQr = prefs.getBoolean("cfg_swipe_qr", true)
+            workHoursAutoPriority = prefs.getBoolean("cfg_work_hours_priority", true)
+            focusDurationMins = prefs.getInt("cfg_focus_mins", 20)
+            newsLanguageIsTamil = prefs.getBoolean("news_lang_tamil", false)
+            val hubStartFocusId = prefs.getString("hub_trigger_focus_id", null)
+            if (!hubStartFocusId.isNullOrBlank()) {
+                prefs.edit().remove("hub_trigger_focus_id").apply()
+                todos.find { it.id == hubStartFocusId }?.let { focusedTask = it }
+            }
+            val hubTimerCmd = prefs.getString("hub_timer_cmd", null)
+            if (hubTimerCmd == "START" && !isWorkTimerRunning) {
+                prefs.edit().remove("hub_timer_cmd").apply()
+                val nowMs = System.currentTimeMillis()
+                workTimerStartMs = nowMs
+                isWorkTimerRunning = true
+                prefs.edit().putLong("work_timer_start_ms", nowMs).apply()
+            } else if (hubTimerCmd == "STOP" && isWorkTimerRunning) {
+                prefs.edit().remove("hub_timer_cmd").apply()
+                val elapsed = ((System.currentTimeMillis() - workTimerStartMs) / 1000L).coerceAtLeast(0L)
+                savedWorkSecondsToday += elapsed
+                isWorkTimerRunning = false
+                workTimerStartMs = 0L
+                prefs.edit().putLong("work_seconds_today", savedWorkSecondsToday).putLong("work_timer_start_ms", 0L).apply()
+            }
+        }
+    }
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                reloadAllFromVault()
+                scope.launch(Dispatchers.IO) {
+                    installedApps = loadAllProfileApps(context)
+                }
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    DisposableEffect(context) {
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(ctx: Context?, intent: Intent?) {
+                reloadAllFromVault()
+            }
+        }
+        val filter = IntentFilter("com.example.minimallauncher.ACTION_HUB_UPDATED")
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            context.registerReceiver(receiver, filter, Context.RECEIVER_EXPORTED)
+        } else {
+            context.registerReceiver(receiver, filter)
+        }
+        onDispose { runCatching { context.unregisterReceiver(receiver) } }
+    }
+
+    // Auto-Restore from surviving Documents/MinimalLauncherBackup/launcher_backup.json on fresh reinstall
+    LaunchedEffect(Unit) {
+        if (!prefs.getBoolean("initial_restore_checked", false)) {
+            val restored = autoRestoreFromPublicBackup(context, prefs)
+            if (restored) {
+                userCategories = loadUserCategories(prefs)
+                todos = loadTodos(prefs, "saved_todos")
+                completedTodos = loadTodos(prefs, "completed_todos")
+                events = loadEvents(prefs)
+                savedWorkSecondsToday = checkAndLoadTodayWorkSeconds(prefs, todayKey)
+                displayedWorkSeconds = savedWorkSecondsToday
+                android.widget.Toast.makeText(context, "Restored tasks, events & analytics from local backup", android.widget.Toast.LENGTH_SHORT).show()
+            }
+            prefs.edit().putBoolean("initial_restore_checked", true).apply()
+        }
+    }
+
     // Load BOTH Personal & Work Profile Apps via LauncherApps
     LaunchedEffect(Unit) {
         withContext(Dispatchers.IO) {
@@ -407,6 +572,7 @@ fun LauncherScreen(activity: Activity) {
                 quickAppSearchQuery = ""
             }
             showNewItemModal -> showNewItemModal = false
+            showControlCenterModal -> showControlCenterModal = false
             showAnalyticsModal -> showAnalyticsModal = false
             showCompletedModal -> showCompletedModal = false
             showDrawer -> {
@@ -463,6 +629,7 @@ fun LauncherScreen(activity: Activity) {
 
     val activeScreenState = when {
         focusedTask != null -> "FOCUS"
+        showControlCenterModal -> "CONTROL_CENTER"
         showAnalyticsModal -> "ANALYTICS"
         showCompletedModal -> "COMPLETED"
         showDrawer -> "DRAWER"
@@ -491,6 +658,56 @@ fun LauncherScreen(activity: Activity) {
                         }
                     )
                 }
+            }
+            "CONTROL_CENTER" -> {
+                ControlCenterAndBackupScreen(
+                    context = context,
+                    activity = activity,
+                    prefs = prefs,
+                    userCategories = userCategories,
+                    workHoursAutoPriority = workHoursAutoPriority,
+                    showChartsWidget = showChartsWidget,
+                    enableWellnessPopups = enableWellnessPopups,
+                    enableSwipeQr = enableSwipeQr,
+                    onToggleWorkHoursPriority = { enabled ->
+                        workHoursAutoPriority = enabled
+                        prefs.edit().putBoolean("cfg_work_hours_priority", enabled).apply()
+                        autoSyncPublicBackup(context, prefs)
+                    },
+                    onToggleCharts = { enabled ->
+                        showChartsWidget = enabled
+                        prefs.edit().putBoolean("cfg_show_charts", enabled).apply()
+                        autoSyncPublicBackup(context, prefs)
+                    },
+                    onToggleWellness = { enabled ->
+                        enableWellnessPopups = enabled
+                        prefs.edit().putBoolean("cfg_wellness_popups", enabled).apply()
+                        autoSyncPublicBackup(context, prefs)
+                    },
+                    onToggleSwipeQr = { enabled ->
+                        enableSwipeQr = enabled
+                        prefs.edit().putBoolean("cfg_swipe_qr", enabled).apply()
+                        autoSyncPublicBackup(context, prefs)
+                    },
+                    onDeleteCategory = { catName ->
+                        userCategories = userCategories.filter { !it.name.equals(catName, ignoreCase = true) }
+                        saveUserCategories(prefs, userCategories)
+                        autoSyncPublicBackup(context, prefs)
+                    },
+                    onBackupExported = { msg ->
+                        android.widget.Toast.makeText(context, msg, android.widget.Toast.LENGTH_SHORT).show()
+                    },
+                    onBackupRestored = {
+                        userCategories = loadUserCategories(prefs)
+                        todos = loadTodos(prefs, "saved_todos")
+                        completedTodos = loadTodos(prefs, "completed_todos")
+                        events = loadEvents(prefs)
+                        savedWorkSecondsToday = checkAndLoadTodayWorkSeconds(prefs, todayKey)
+                        displayedWorkSeconds = savedWorkSecondsToday
+                        android.widget.Toast.makeText(context, "All data restored successfully!", android.widget.Toast.LENGTH_SHORT).show()
+                    },
+                    onClose = { showControlCenterModal = false }
+                )
             }
             "ANALYTICS" -> {
                 AnalyticsDashboardScreen(
@@ -522,6 +739,8 @@ fun LauncherScreen(activity: Activity) {
                 AppDrawerScreen(
                     apps = installedApps,
                     isSelectionMode = isSelectingCustomApp,
+                    workHoursAutoPriority = workHoursAutoPriority,
+                    onUninstallApp = { app -> uninstallApp(context, app) },
                     onAppClick = { app ->
                         if (isSelectingCustomApp) {
                             customAppPkg = app.packageName
@@ -613,12 +832,15 @@ fun LauncherScreen(activity: Activity) {
                     .sumOf { it.plannedMinutes }
                 val highImpactPct = if (allTrackedTasks.isEmpty()) 100 else ((highImpactMins * 100f) / totalPlannedAll).roundToInt().coerceIn(0, 100)
 
-                val quickFilteredApps = remember(installedApps, quickAppSearchQuery) {
+                val quickFilteredApps = remember(installedApps, quickAppSearchQuery, workHoursAutoPriority, currentDateTime) {
                     if (quickAppSearchQuery.isBlank()) emptyList()
-                    else installedApps.filter {
-                        it.label.contains(quickAppSearchQuery, ignoreCase = true) ||
-                                (it.isWorkProfile && "work".contains(quickAppSearchQuery, ignoreCase = true))
-                    }.take(6)
+                    else {
+                        val matches = installedApps.filter {
+                            it.label.contains(quickAppSearchQuery, ignoreCase = true) ||
+                                    (it.isWorkProfile && "work".contains(quickAppSearchQuery, ignoreCase = true))
+                        }
+                        sortAppsByWorkHours(matches, workHoursAutoPriority).take(6)
+                    }
                 }
 
                 Box(
@@ -627,7 +849,7 @@ fun LauncherScreen(activity: Activity) {
                         .background(Color.Black)
                         .pointerInput(Unit) {
                             detectHorizontalDragGestures { _, dragAmount ->
-                                if (dragAmount > 50f) {
+                                if (enableSwipeQr && dragAmount > 50f) {
                                     openPhonePeQrScanner(context)
                                 }
                             }
@@ -637,7 +859,7 @@ fun LauncherScreen(activity: Activity) {
                     Column(
                         modifier = Modifier
                             .fillMaxSize()
-                            .padding(bottom = 96.dp)
+                            .padding(bottom = 112.dp)
                     ) {
                         Spacer(modifier = Modifier.height(6.dp))
 
@@ -701,6 +923,7 @@ fun LauncherScreen(activity: Activity) {
                         Spacer(modifier = Modifier.height(14.dp))
 
                         // --- SPACIOUS, HIGH-CLARITY 2-CARD PERFORMANCE CHARTS ---
+                        if (showChartsWidget) {
                         SpaciousTwoCardCharts(
                             productivityPct = productivityPct,
                             animatedProgress = animatedProgress,
@@ -708,6 +931,7 @@ fun LauncherScreen(activity: Activity) {
                             highImpactPct = highImpactPct,
                             onOpenFullAnalytics = { showAnalyticsModal = true }
                         )
+                        }
 
                         Spacer(modifier = Modifier.height(14.dp))
 
@@ -882,6 +1106,22 @@ fun LauncherScreen(activity: Activity) {
                                         color = if (showMusicPlayer) Color.Black else Color.White,
                                         fontSize = 13.sp,
                                         fontWeight = FontWeight.Bold
+                                    )
+                                }
+
+                                Box(
+                                    contentAlignment = Alignment.Center,
+                                    modifier = Modifier
+                                        .size(30.dp)
+                                        .clip(CircleShape)
+                                        .background(Color(0xFF1A1A1A))
+                                        .clickable { showControlCenterModal = true }
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Settings,
+                                        contentDescription = "Launcher Control & Backup",
+                                        tint = Color.White,
+                                        modifier = Modifier.size(14.dp)
                                     )
                                 }
 
@@ -1144,6 +1384,18 @@ fun LauncherScreen(activity: Activity) {
                                     },
                                     singleLine = true,
                                     shape = CircleShape,
+                                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                                    keyboardActions = KeyboardActions(
+                                        onSearch = {
+                                            val topApp = quickFilteredApps.firstOrNull()
+                                            if (topApp != null) {
+                                                launchAppInfo(context, topApp)
+                                                quickAppSearchQuery = ""
+                                                isSearchExpanded = false
+                                                keyboardController?.hide()
+                                            }
+                                        }
+                                    ),
                                     colors = OutlinedTextFieldDefaults.colors(
                                         focusedTextColor = Color.White,
                                         unfocusedTextColor = Color.White,
@@ -1157,6 +1409,7 @@ fun LauncherScreen(activity: Activity) {
                                         .fillMaxWidth()
                                         .height(48.dp)
                                         .padding(end = 8.dp)
+                                        .focusRequester(searchFocusRequester)
                                 )
                             }
 
@@ -1184,7 +1437,7 @@ fun LauncherScreen(activity: Activity) {
                             }
                         }
 
-                        Spacer(modifier = Modifier.height(10.dp))
+                        Spacer(modifier = Modifier.height(22.dp))
 
                         // 4 Bottom Dock Icons (Dialer, Messages, World/Browser, Custom App)
                         Row(
@@ -1374,18 +1627,34 @@ fun LauncherScreen(activity: Activity) {
                         ) {
                             userCategories.forEachIndexed { idx, cat ->
                                 val selected = idx == selectedCategoryIndex
-                                Box(
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
                                     modifier = Modifier
                                         .clip(CircleShape)
                                         .background(if (selected) Color.White else Color(0xFF262626))
                                         .clickable { selectedCategoryIndex = idx }
-                                        .padding(horizontal = 12.dp, vertical = 6.dp)
+                                        .padding(start = 12.dp, end = 8.dp, top = 6.dp, bottom = 6.dp)
                                 ) {
                                     Text(
                                         text = cat.name,
                                         color = if (selected) Color.Black else Color.White,
                                         fontSize = 11.5.sp,
                                         fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal
+                                    )
+                                    Text(
+                                        text = "✕",
+                                        color = if (selected) Color.Black.copy(alpha = 0.65f) else Color.White.copy(alpha = 0.55f),
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        modifier = Modifier.clickable {
+                                            userCategories = userCategories.filterIndexed { i, _ -> i != idx }
+                                            saveUserCategories(prefs, userCategories)
+                                            autoSyncPublicBackup(context, prefs)
+                                            if (selectedCategoryIndex >= userCategories.size) {
+                                                selectedCategoryIndex = (userCategories.size - 1).coerceAtLeast(0)
+                                            }
+                                        }
                                     )
                                 }
                             }
@@ -3284,20 +3553,25 @@ fun DockIconButton(icon: ImageVector, description: String, onClick: () -> Unit) 
 }
 
 // --- FULL APP DRAWER (SHOWS BOTH PERSONAL & WORK PROFILE APPS WITH [WORK] BADGE) ---
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun AppDrawerScreen(
     apps: List<AppInfo>,
     isSelectionMode: Boolean,
+    workHoursAutoPriority: Boolean,
+    onUninstallApp: (AppInfo) -> Unit,
     onAppClick: (AppInfo) -> Unit,
     onClose: () -> Unit
 ) {
     var searchQuery by remember { mutableStateOf("") }
-    val filteredApps = remember(apps, searchQuery) {
-        if (searchQuery.isBlank()) apps
+    val keyboardController = LocalSoftwareKeyboardController.current
+    val filteredApps = remember(apps, searchQuery, workHoursAutoPriority) {
+        val base = if (searchQuery.isBlank()) apps
         else apps.filter {
             it.label.contains(searchQuery, ignoreCase = true) ||
                     (it.isWorkProfile && "work".contains(searchQuery, ignoreCase = true))
         }
+        sortAppsByWorkHours(base, workHoursAutoPriority)
     }
 
     Column(
@@ -3323,6 +3597,16 @@ fun AppDrawerScreen(
                 },
                 singleLine = true,
                 shape = CircleShape,
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                keyboardActions = KeyboardActions(
+                    onSearch = {
+                        val topApp = filteredApps.firstOrNull()
+                        if (topApp != null) {
+                            keyboardController?.hide()
+                            onAppClick(topApp)
+                        }
+                    }
+                ),
                 modifier = Modifier.weight(1f),
                 colors = OutlinedTextFieldDefaults.colors(
                     focusedTextColor = Color.White,
@@ -3354,27 +3638,51 @@ fun AppDrawerScreen(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clickable { onAppClick(app) }
+                        .combinedClickable(
+                            onClick = { onAppClick(app) },
+                            onLongClick = { if (!isSelectionMode) onUninstallApp(app) }
+                        )
                         .padding(vertical = 12.dp)
                 ) {
-                    Text(
-                        text = app.label,
-                        color = Color.White,
-                        fontSize = 20.sp,
-                        fontWeight = FontWeight.Light
-                    )
-                    if (app.isWorkProfile) {
-                        Box(
-                            modifier = Modifier
-                                .clip(CircleShape)
-                                .background(Color.White)
-                                .padding(horizontal = 9.dp, vertical = 3.dp)
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text(
+                            text = app.label,
+                            color = Color.White,
+                            fontSize = 19.sp,
+                            fontWeight = FontWeight.Light,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        if (app.isWorkProfile) {
+                            Box(
+                                modifier = Modifier
+                                    .clip(CircleShape)
+                                    .background(Color.White)
+                                    .padding(horizontal = 8.dp, vertical = 2.dp)
+                            ) {
+                                Text(
+                                    text = "WORK",
+                                    color = Color.Black,
+                                    fontSize = 9.5.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                        }
+                    }
+                    if (!isSelectionMode) {
+                        IconButton(
+                            onClick = { onUninstallApp(app) },
+                            modifier = Modifier.size(30.dp)
                         ) {
-                            Text(
-                                text = "WORK",
-                                color = Color.Black,
-                                fontSize = 10.sp,
-                                fontWeight = FontWeight.Bold
+                            Icon(
+                                imageVector = Icons.Default.Delete,
+                                contentDescription = "Uninstall ${app.label}",
+                                tint = Color.White.copy(alpha = 0.4f),
+                                modifier = Modifier.size(16.dp)
                             )
                         }
                     }
@@ -3557,6 +3865,7 @@ fun saveUserCategories(prefs: SharedPreferences, list: List<UserCategory>) {
         arr.put(obj)
     }
     prefs.edit().putString("user_categories_v2", arr.toString()).apply()
+    globalLauncherContext?.let { autoSyncPublicBackup(it, prefs) }
 }
 
 fun checkAndLoadTodayWorkSeconds(prefs: SharedPreferences, todayKey: String): Long {
@@ -3658,6 +3967,7 @@ fun saveTodos(prefs: SharedPreferences, prefKey: String, list: List<TodoItem>) {
         array.put(obj)
     }
     prefs.edit().putString(prefKey, array.toString()).apply()
+    globalLauncherContext?.let { autoSyncPublicBackup(it, prefs) }
 }
 
 fun loadTodos(prefs: SharedPreferences, prefKey: String): List<TodoItem> {
@@ -3696,6 +4006,7 @@ fun saveEvents(prefs: SharedPreferences, list: List<EventItem>) {
         array.put(obj)
     }
     prefs.edit().putString("saved_events_v2", array.toString()).apply()
+    globalLauncherContext?.let { autoSyncPublicBackup(it, prefs) }
 }
 
 fun loadEvents(prefs: SharedPreferences): List<EventItem> {
@@ -3717,4 +4028,639 @@ fun loadEvents(prefs: SharedPreferences): List<EventItem> {
         }
     }
     return result
+}
+
+
+// --- MINIMALIST PURE-BLACK LAUNCH SPLASH SCREEN ---
+@Composable
+fun MinimalSplashScreen() {
+    Box(
+        contentAlignment = Alignment.Center,
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color.Black)
+    ) {
+        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+            // Custom Vector Monogram Mark
+            Canvas(modifier = Modifier.size(64.dp)) {
+                val r = size.minDimension * 0.44f
+                drawCircle(
+                    color = Color.White.copy(alpha = 0.2f),
+                    radius = r,
+                    style = Stroke(width = 3.dp.toPx())
+                )
+                drawArc(
+                    color = Color.White,
+                    startAngle = -90f,
+                    sweepAngle = 270f,
+                    useCenter = false,
+                    style = Stroke(width = 3.dp.toPx(), cap = StrokeCap.Round)
+                )
+                drawCircle(
+                    color = Color.White,
+                    radius = 5.dp.toPx(),
+                    center = center
+                )
+            }
+            Spacer(modifier = Modifier.height(18.dp))
+            Text(
+                text = "MINIMAL LAUNCHER",
+                color = Color.White,
+                fontSize = 14.sp,
+                fontWeight = FontWeight.Bold,
+                letterSpacing = 3.5.sp
+            )
+            Spacer(modifier = Modifier.height(6.dp))
+            Text(
+                text = "FOCUS · CLARITY · ZERO CLUTTER",
+                color = Color.White.copy(alpha = 0.45f),
+                fontSize = 9.5.sp,
+                letterSpacing = 2.sp
+            )
+        }
+    }
+}
+
+// --- CONTROL CENTER: ONE-TAP DEFAULT LAUNCHER, PERMISSIONS, CATEGORY MANAGER & UNINSTALL-SAFE BACKUP ---
+@Composable
+fun ControlCenterAndBackupScreen(
+    context: Context,
+    activity: Activity,
+    prefs: SharedPreferences,
+    userCategories: List<UserCategory>,
+    workHoursAutoPriority: Boolean,
+    showChartsWidget: Boolean,
+    enableWellnessPopups: Boolean,
+    enableSwipeQr: Boolean,
+    onToggleWorkHoursPriority: (Boolean) -> Unit,
+    onToggleCharts: (Boolean) -> Unit,
+    onToggleWellness: (Boolean) -> Unit,
+    onToggleSwipeQr: (Boolean) -> Unit,
+    onDeleteCategory: (String) -> Unit,
+    onBackupExported: (String) -> Unit,
+    onBackupRestored: () -> Unit,
+    onClose: () -> Unit
+) {
+    val isDefaultHome = remember { isAppDefaultLauncher(context) }
+
+    // File Picker to Restore Backup JSON from Anywhere on Device
+    val restorePickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri: Uri? ->
+        if (uri != null) {
+            val ok = importBackupFromUri(context, prefs, uri)
+            if (ok) {
+                onBackupRestored()
+            } else {
+                onBackupExported("Invalid backup file selected.")
+            }
+        }
+    }
+
+    // File Creator to Export Backup JSON Anywhere
+    val exportPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/json")
+    ) { uri: Uri? ->
+        if (uri != null) {
+            val ok = exportBackupToUri(context, prefs, uri)
+            if (ok) {
+                onBackupExported("Backup exported successfully!")
+            }
+        }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color.Black)
+            .padding(24.dp)
+    ) {
+        Spacer(modifier = Modifier.height(10.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = "Launcher Control Hub",
+                color = Color.White,
+                fontSize = 20.sp,
+                fontWeight = FontWeight.Bold
+            )
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .size(34.dp)
+                    .clip(CircleShape)
+                    .background(Color(0xFF1C1C1C))
+                    .clickable(onClick = onClose)
+            ) {
+                Icon(Icons.Default.Close, contentDescription = "Close", tint = Color.White, modifier = Modifier.size(16.dp))
+            }
+        }
+
+        Spacer(modifier = Modifier.height(16.dp))
+
+        LazyColumn(
+            modifier = Modifier.fillMaxSize(),
+            verticalArrangement = Arrangement.spacedBy(14.dp)
+        ) {
+            // 1. ONE-TAP DEFAULT LAUNCHER & PERMISSIONS SETUP
+            item {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(18.dp))
+                        .background(Color(0xFF141414))
+                        .padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Text(
+                        text = "1. ONE-TAP LAUNCHER & PERMISSIONS",
+                        color = Color.White,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        letterSpacing = 1.sp
+                    )
+                    Text(
+                        text = if (isDefaultHome) "Status: ✓ Active Default Home Launcher" else "Status: Not set as Default Launcher yet",
+                        color = if (isDefaultHome) Color.White else Color.White.copy(alpha = 0.7f),
+                        fontSize = 12.sp
+                    )
+
+                    // Direct One-Tap System Role / Home Chooser Prompt
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(42.dp)
+                            .clip(CircleShape)
+                            .background(Color.White)
+                            .clickable { promptSetDefaultLauncher(context, activity) }
+                    ) {
+                        Text(
+                            text = "Set as Default Home Launcher →",
+                            color = Color.Black,
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(38.dp)
+                                .clip(CircleShape)
+                                .background(Color(0xFF242424))
+                                .clickable {
+                                    val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                                        data = Uri.fromParts("package", context.packageName, null)
+                                        flags = Intent.FLAG_ACTIVITY_NEW_TASK
+                                    }
+                                    runCatching { context.startActivity(intent) }
+                                }
+                        ) {
+                            Text("App Permissions", color = Color.White, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold)
+                        }
+
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(38.dp)
+                                .clip(CircleShape)
+                                .background(Color(0xFF242424))
+                                .clickable {
+                                    val intent = Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS).apply {
+                                        flags = Intent.FLAG_ACTIVITY_NEW_TASK
+                                    }
+                                    runCatching { context.startActivity(intent) }
+                                }
+                        ) {
+                            Text("Battery Unrestricted", color = Color.White, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+                }
+            }
+
+            // 1B. LAUNCHER BEHAVIOR & WORK-HOURS AUTO-PRIORITY
+            item {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(18.dp))
+                        .background(Color(0xFF141414))
+                        .padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text(
+                        text = "LAUNCHER CONTROLS & SMART SORTING",
+                        color = Color.White,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        letterSpacing = 1.sp
+                    )
+                    ControlHubSwitchRow(
+                        title = "Work-Hours Auto-Priority",
+                        subtitle = "Sort Work apps first 9:30 AM – 6:30 PM; Personal apps after",
+                        checked = workHoursAutoPriority,
+                        onCheckedChange = onToggleWorkHoursPriority
+                    )
+                    ControlHubSwitchRow(
+                        title = "Home Performance Charts",
+                        subtitle = "Display 7-Day Velocity & Daily Goal cards on Home",
+                        checked = showChartsWidget,
+                        onCheckedChange = onToggleCharts
+                    )
+                    ControlHubSwitchRow(
+                        title = "20m+ Wellness Pop-Ups",
+                        subtitle = "Hydration, breathing & stretch prompts during long streaks",
+                        checked = enableWellnessPopups,
+                        onCheckedChange = onToggleWellness
+                    )
+                    ControlHubSwitchRow(
+                        title = "Right-Swipe PhonePe QR",
+                        subtitle = "Swipe right on Home to open UPI QR scanner",
+                        checked = enableSwipeQr,
+                        onCheckedChange = onToggleSwipeQr
+                    )
+                }
+            }
+
+            // 2. UNINSTALL-SAFE LOCAL BACKUP & RESTORE
+            item {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(18.dp))
+                        .background(Color(0xFF141414))
+                        .padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Text(
+                        text = "2. UNINSTALL-SAFE LOCAL BACKUP & RESTORE",
+                        color = Color.White,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        letterSpacing = 1.sp
+                    )
+                    Text(
+                        text = "Saves all Tasks, Completed Archive, Timeline Events, Categories & Work Hours to Documents/MinimalLauncherBackup so data survives uninstalls.",
+                        color = Color.White.copy(alpha = 0.65f),
+                        fontSize = 11.5.sp
+                    )
+
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(42.dp)
+                                .clip(CircleShape)
+                                .background(Color.White)
+                                .clickable {
+                                    val saved = autoSyncPublicBackup(context, prefs)
+                                    if (saved) {
+                                        onBackupExported("Saved to Documents/MinimalLauncherBackup/launcher_backup.json")
+                                    } else {
+                                        exportPickerLauncher.launch("minimal_launcher_backup.json")
+                                    }
+                                }
+                        ) {
+                            Text("Save Local Backup", color = Color.Black, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                        }
+
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(42.dp)
+                                .clip(CircleShape)
+                                .background(Color(0xFF242424))
+                                .border(1.dp, Color.White.copy(alpha = 0.35f), CircleShape)
+                                .clickable {
+                                    val restored = autoRestoreFromPublicBackup(context, prefs)
+                                    if (restored) {
+                                        onBackupRestored()
+                                    } else {
+                                        restorePickerLauncher.launch(arrayOf("application/json", "*/*"))
+                                    }
+                                }
+                        ) {
+                            Text("Restore Data", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                        }
+                    }
+
+                    Text(
+                        text = "Pick custom backup file from storage →",
+                        color = Color.White.copy(alpha = 0.55f),
+                        fontSize = 11.sp,
+                        modifier = Modifier
+                            .clickable { restorePickerLauncher.launch(arrayOf("application/json", "*/*")) }
+                            .padding(top = 2.dp)
+                    )
+                }
+            }
+
+            // 3. MANAGE & DELETE USER CATEGORIES
+            item {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(18.dp))
+                        .background(Color(0xFF141414))
+                        .padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = "3. MANAGE CATEGORIES (${userCategories.size})",
+                        color = Color.White,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        letterSpacing = 1.sp
+                    )
+                    if (userCategories.isEmpty()) {
+                        Text(
+                            text = "No custom categories created yet.",
+                            color = Color.White.copy(alpha = 0.5f),
+                            fontSize = 12.sp
+                        )
+                    } else {
+                        userCategories.forEach { cat ->
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(Color(0xFF1E1E1E))
+                                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column {
+                                    Text(
+                                        text = cat.name,
+                                        color = Color.White,
+                                        fontSize = 14.sp,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                    Text(
+                                        text = if (cat.isHighImpact) "High-Impact" else "Admin / Busy",
+                                        color = Color.White.copy(alpha = 0.55f),
+                                        fontSize = 11.sp
+                                    )
+                                }
+                                IconButton(
+                                    onClick = { onDeleteCategory(cat.name) },
+                                    modifier = Modifier.size(30.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Delete,
+                                        contentDescription = "Delete Category",
+                                        tint = Color.White,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// --- ONE-TAP DEFAULT LAUNCHER HELPER ---
+fun isAppDefaultLauncher(context: Context): Boolean {
+    val intent = Intent(Intent.ACTION_MAIN).apply { addCategory(Intent.CATEGORY_HOME) }
+    val resolveInfo = context.packageManager.resolveActivity(intent, 0)
+    return resolveInfo?.activityInfo?.packageName == context.packageName
+}
+
+fun promptSetDefaultLauncher(context: Context, activity: Activity) {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        val roleManager = context.getSystemService(Context.ROLE_SERVICE) as? RoleManager
+        if (roleManager != null && roleManager.isRoleAvailable(RoleManager.ROLE_HOME) && !roleManager.isRoleHeld(RoleManager.ROLE_HOME)) {
+            val roleIntent = roleManager.createRequestRoleIntent(RoleManager.ROLE_HOME)
+            runCatching {
+                activity.startActivityForResult(roleIntent, 9001)
+                return
+            }
+        }
+    }
+    val homeSettingsIntent = Intent(Settings.ACTION_HOME_SETTINGS).apply {
+        flags = Intent.FLAG_ACTIVITY_NEW_TASK
+    }
+    runCatching { context.startActivity(homeSettingsIntent) }
+}
+
+// --- UNINSTALL-SAFE PUBLIC STORAGE BACKUP & RESTORE (SURVIVES MULTIPLE UNINSTALLS/REINSTALLS) ---
+fun buildFullBackupJson(prefs: SharedPreferences): String {
+    val root = JSONObject()
+    root.put("version", 1)
+    root.put("exportedAtMs", System.currentTimeMillis())
+    root.put("user_categories_v2", prefs.getString("user_categories_v2", "[]"))
+    root.put("saved_todos", prefs.getString("saved_todos", "[]"))
+    root.put("completed_todos", prefs.getString("completed_todos", "[]"))
+    root.put("saved_events_v2", prefs.getString("saved_events_v2", "[]"))
+    root.put("work_date", prefs.getString("work_date", LocalDate.now().toString()))
+    root.put("work_seconds_today", prefs.getLong("work_seconds_today", 0L))
+    root.put("cfg_show_charts", prefs.getBoolean("cfg_show_charts", true))
+    root.put("cfg_show_music", prefs.getBoolean("cfg_show_music", false))
+    root.put("cfg_wellness_popups", prefs.getBoolean("cfg_wellness_popups", true))
+    root.put("cfg_swipe_qr", prefs.getBoolean("cfg_swipe_qr", true))
+    root.put("cfg_work_hours_priority", prefs.getBoolean("cfg_work_hours_priority", true))
+    root.put("cfg_focus_mins", prefs.getInt("cfg_focus_mins", 20))
+    root.put("news_lang_tamil", prefs.getBoolean("news_lang_tamil", false))
+
+    val historyObj = JSONObject()
+    prefs.all.forEach { (k, v) ->
+        if (k.startsWith("work_hist_") || k.startsWith("added_count_") || k.startsWith("completed_count_")) {
+            historyObj.put(k, v)
+        }
+    }
+    root.put("analytics_history", historyObj)
+    return root.toString(2)
+}
+
+fun applyFullBackupJson(prefs: SharedPreferences, jsonStr: String): Boolean {
+    return runCatching {
+        val root = JSONObject(jsonStr)
+        val editor = prefs.edit()
+        if (root.has("user_categories_v2")) editor.putString("user_categories_v2", root.getString("user_categories_v2"))
+        if (root.has("saved_todos")) editor.putString("saved_todos", root.getString("saved_todos"))
+        if (root.has("completed_todos")) editor.putString("completed_todos", root.getString("completed_todos"))
+        if (root.has("saved_events_v2")) editor.putString("saved_events_v2", root.getString("saved_events_v2"))
+        if (root.has("work_date")) editor.putString("work_date", root.getString("work_date"))
+        if (root.has("work_seconds_today")) editor.putLong("work_seconds_today", root.getLong("work_seconds_today"))
+        if (root.has("cfg_show_charts")) editor.putBoolean("cfg_show_charts", root.getBoolean("cfg_show_charts"))
+        if (root.has("cfg_show_music")) editor.putBoolean("cfg_show_music", root.getBoolean("cfg_show_music"))
+        if (root.has("cfg_wellness_popups")) editor.putBoolean("cfg_wellness_popups", root.getBoolean("cfg_wellness_popups"))
+        if (root.has("cfg_swipe_qr")) editor.putBoolean("cfg_swipe_qr", root.getBoolean("cfg_swipe_qr"))
+        if (root.has("cfg_work_hours_priority")) editor.putBoolean("cfg_work_hours_priority", root.getBoolean("cfg_work_hours_priority"))
+        if (root.has("cfg_focus_mins")) editor.putInt("cfg_focus_mins", root.getInt("cfg_focus_mins"))
+        if (root.has("news_lang_tamil")) editor.putBoolean("news_lang_tamil", root.getBoolean("news_lang_tamil"))
+        if (root.has("hub_trigger_focus_id")) editor.putString("hub_trigger_focus_id", root.getString("hub_trigger_focus_id"))
+        if (root.has("hub_timer_cmd")) editor.putString("hub_timer_cmd", root.getString("hub_timer_cmd"))
+
+        val historyObj = root.optJSONObject("analytics_history")
+        if (historyObj != null) {
+            val keys = historyObj.keys()
+            while (keys.hasNext()) {
+                val k = keys.next()
+                val v = historyObj.get(k)
+                when (v) {
+                    is Long -> editor.putLong(k, v)
+                    is Int -> if (k.startsWith("work_hist_")) editor.putLong(k, v.toLong()) else editor.putInt(k, v)
+                }
+            }
+        }
+        editor.apply()
+        true
+    }.getOrDefault(false)
+}
+
+fun autoSyncPublicBackup(context: Context, prefs: SharedPreferences): Boolean {
+    val jsonStr = buildFullBackupJson(prefs)
+    return runCatching {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val resolver = context.contentResolver
+            val relPath = "${Environment.DIRECTORY_DOCUMENTS}/MinimalLauncherBackup"
+            val selection = "${MediaStore.MediaColumns.RELATIVE_PATH} LIKE ? AND ${MediaStore.MediaColumns.DISPLAY_NAME} = ?"
+            val selectionArgs = arrayOf("%MinimalLauncherBackup%", "launcher_backup.json")
+            resolver.delete(MediaStore.Files.getContentUri("external"), selection, selectionArgs)
+
+            val values = ContentValues().apply {
+                put(MediaStore.MediaColumns.DISPLAY_NAME, "launcher_backup.json")
+                put(MediaStore.MediaColumns.MIME_TYPE, "application/json")
+                put(MediaStore.MediaColumns.RELATIVE_PATH, relPath)
+            }
+            val uri = resolver.insert(MediaStore.Files.getContentUri("external"), values)
+            if (uri != null) {
+                resolver.openOutputStream(uri)?.use { out ->
+                    out.write(jsonStr.toByteArray(Charsets.UTF_8))
+                }
+                true
+            } else false
+        } else {
+            val dir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOCUMENTS), "MinimalLauncherBackup")
+            if (!dir.exists()) dir.mkdirs()
+            File(dir, "launcher_backup.json").writeText(jsonStr, Charsets.UTF_8)
+            true
+        }
+    }.getOrDefault(false)
+}
+
+fun autoRestoreFromPublicBackup(context: Context, prefs: SharedPreferences): Boolean {
+    return runCatching {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val resolver = context.contentResolver
+            val selection = "${MediaStore.MediaColumns.RELATIVE_PATH} LIKE ? AND ${MediaStore.MediaColumns.DISPLAY_NAME} = ?"
+            val selectionArgs = arrayOf("%MinimalLauncherBackup%", "launcher_backup.json")
+            resolver.query(
+                MediaStore.Files.getContentUri("external"),
+                arrayOf(MediaStore.MediaColumns._ID),
+                selection,
+                selectionArgs,
+                "${MediaStore.MediaColumns.DATE_MODIFIED} DESC"
+            )?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val id = cursor.getLong(0)
+                    val uri = Uri.withAppendedPath(MediaStore.Files.getContentUri("external"), id.toString())
+                    val text = resolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
+                    if (!text.isNullOrBlank()) {
+                        return applyFullBackupJson(prefs, text)
+                    }
+                }
+            }
+            false
+        } else {
+            val file = File(
+                File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOCUMENTS), "MinimalLauncherBackup"),
+                "launcher_backup.json"
+            )
+            if (file.exists()) {
+                applyFullBackupJson(prefs, file.readText(Charsets.UTF_8))
+            } else false
+        }
+    }.getOrDefault(false)
+}
+
+fun exportBackupToUri(context: Context, prefs: SharedPreferences, uri: Uri): Boolean {
+    return runCatching {
+        val jsonStr = buildFullBackupJson(prefs)
+        context.contentResolver.openOutputStream(uri)?.use { out ->
+            out.write(jsonStr.toByteArray(Charsets.UTF_8))
+        }
+        true
+    }.getOrDefault(false)
+}
+
+fun importBackupFromUri(context: Context, prefs: SharedPreferences, uri: Uri): Boolean {
+    return runCatching {
+        val jsonStr = context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
+        if (!jsonStr.isNullOrBlank()) applyFullBackupJson(prefs, jsonStr) else false
+    }.getOrDefault(false)
+}
+
+
+@Composable
+fun ControlHubSwitchRow(
+    title: String,
+    subtitle: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable { onCheckedChange(!checked) }
+            .padding(vertical = 6.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
+            Text(text = title, color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+            Text(text = subtitle, color = Color.White.copy(alpha = 0.55f), fontSize = 10.5.sp)
+        }
+        Switch(
+            checked = checked,
+            onCheckedChange = onCheckedChange,
+            colors = SwitchDefaults.colors(
+                checkedThumbColor = Color.Black,
+                checkedTrackColor = Color.White,
+                uncheckedThumbColor = Color.White,
+                uncheckedTrackColor = Color(0xFF2B2B2B)
+            )
+        )
+    }
+}
+
+fun isCurrentlyWorkHours(): Boolean {
+    val now = LocalTime.now()
+    val start = LocalTime.of(9, 30)
+    val end = LocalTime.of(18, 30)
+    return !now.isBefore(start) && !now.isAfter(end)
+}
+
+fun sortAppsByWorkHours(apps: List<AppInfo>, autoPriorityEnabled: Boolean): List<AppInfo> {
+    if (!autoPriorityEnabled) {
+        return apps.sortedWith(compareBy({ it.label.lowercase(Locale.ENGLISH) }, { it.isWorkProfile }))
+    }
+    val workHours = isCurrentlyWorkHours()
+    return if (workHours) {
+        apps.sortedWith(compareByDescending<AppInfo> { it.isWorkProfile }.thenBy { it.label.lowercase(Locale.ENGLISH) })
+    } else {
+        apps.sortedWith(compareBy<AppInfo> { it.isWorkProfile }.thenBy { it.label.lowercase(Locale.ENGLISH) })
+    }
+}
+
+fun uninstallApp(context: Context, app: AppInfo) {
+    val intent = Intent(Intent.ACTION_DELETE).apply {
+        data = Uri.parse("package:${app.packageName}")
+        putExtra("android.intent.extra.USER", app.userHandle)
+        flags = Intent.FLAG_ACTIVITY_NEW_TASK
+    }
+    runCatching { context.startActivity(intent) }
 }
