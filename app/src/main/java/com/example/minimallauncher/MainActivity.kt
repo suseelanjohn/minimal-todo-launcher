@@ -145,7 +145,9 @@ data class TodoItem(
     val plannedMinutes: Int = 30,
     val blocker: String = "None",
     val createdAtMs: Long = System.currentTimeMillis(),
-    val completedAtMs: Long = 0L
+    val completedAtMs: Long = 0L,
+    val isDailyRepeat: Boolean = false,
+    val reminderTime: String = "" // "", "ALWAYS", or "HH:mm" (24h)
 )
 
 data class EventItem(
@@ -153,7 +155,9 @@ data class EventItem(
     val title: String,
     val startTime: String = "12:00",
     val endTime: String = "",
-    val isCompleted: Boolean = false
+    val isCompleted: Boolean = false,
+    val completedAtMs: Long = 0L,
+    val isDailyRepeat: Boolean = false
 )
 
 data class AppInfo(
@@ -242,7 +246,8 @@ fun LauncherScreen(
     var userCategories by remember { mutableStateOf(loadUserCategories(prefs)) }
     var todos by remember { mutableStateOf(loadTodos(prefs, "saved_todos")) }
     var completedTodos by remember { mutableStateOf(loadTodos(prefs, "completed_todos")) }
-    var events by remember { mutableStateOf(loadEvents(prefs)) }
+    var events by remember { mutableStateOf(loadEvents(prefs, "saved_events_v2")) }
+    var completedEvents by remember { mutableStateOf(loadEvents(prefs, "completed_events_v2")) }
     var customAppPkg by remember { mutableStateOf(prefs.getString("custom_app_pkg", null)) }
     var customAppClass by remember { mutableStateOf(prefs.getString("custom_app_class", null)) }
     var customAppSerial by remember { mutableLongStateOf(prefs.getLong("custom_app_serial", -1L)) }
@@ -341,6 +346,9 @@ fun LauncherScreen(
     var newTitleText by remember { mutableStateOf("") }
     var newEventStartTime by remember { mutableStateOf("12:10") }
     var newEventEndTime by remember { mutableStateOf("13:10") }
+    var newIsDailyRepeat by remember { mutableStateOf(false) }
+    var newReminderMode by remember { mutableStateOf("OFF") } // "OFF", "ALWAYS", "TIME"
+    var newReminderTime by remember { mutableStateOf("11:00") }
     var selectedCategoryIndex by remember { mutableIntStateOf(0) }
     var selectedPlannedIndex by remember { mutableIntStateOf(1) }
 
@@ -350,11 +358,14 @@ fun LauncherScreen(
     var editTodoCategory by remember { mutableStateOf("") }
     var editTodoPlannedMins by remember { mutableIntStateOf(30) }
     var editTodoBlocker by remember { mutableStateOf("None") }
+    var editTodoDailyRepeat by remember { mutableStateOf(false) }
+    var editTodoReminderTime by remember { mutableStateOf("") }
 
     var editingEvent by remember { mutableStateOf<EventItem?>(null) }
     var editEventTitle by remember { mutableStateOf("") }
     var editEventStart by remember { mutableStateOf("") }
     var editEventEnd by remember { mutableStateOf("") }
+    var editEventDailyRepeat by remember { mutableStateOf(false) }
 
     // Audio News Reader
     var isReadingNews by remember { mutableStateOf(false) }
@@ -452,6 +463,57 @@ fun LauncherScreen(
         }
     }
 
+    // Automatic Daily Repeat Spawner (Runs on launch & whenever the calendar day rolls over)
+    LaunchedEffect(currentDateTime.toLocalDate()) {
+        val currentDayStr = LocalDate.now().toString()
+        val lastRepeatDay = prefs.getString("last_daily_repeat_date", "") ?: ""
+        if (lastRepeatDay != currentDayStr) {
+            var updatedTodos = todos
+            var todosChanged = false
+            completedTodos.filter { it.isDailyRepeat }.distinctBy { "${it.text}|${it.category}" }.forEach { rep ->
+                val alreadyActive = updatedTodos.any {
+                    it.text.equals(rep.text, ignoreCase = true) && it.category.equals(rep.category, ignoreCase = true)
+                }
+                if (!alreadyActive) {
+                    updatedTodos = listOf(
+                        rep.copy(
+                            id = UUID.randomUUID().toString(),
+                            createdAtMs = System.currentTimeMillis(),
+                            completedAtMs = 0L
+                        )
+                    ) + updatedTodos
+                    todosChanged = true
+                }
+            }
+            if (todosChanged) {
+                todos = updatedTodos
+                saveTodos(prefs, "saved_todos", todos)
+            }
+
+            var updatedEvents = events
+            var eventsChanged = false
+            completedEvents.filter { it.isDailyRepeat }.distinctBy { "${it.title}|${it.startTime}" }.forEach { repEv ->
+                val alreadyActive = updatedEvents.any {
+                    it.title.equals(repEv.title, ignoreCase = true) && it.startTime == repEv.startTime
+                }
+                if (!alreadyActive) {
+                    updatedEvents = (updatedEvents + repEv.copy(
+                        id = UUID.randomUUID().toString(),
+                        isCompleted = false,
+                        completedAtMs = 0L
+                    )).sortedBy { parseTimeToMinutes(it.startTime) }
+                    eventsChanged = true
+                }
+            }
+            if (eventsChanged) {
+                events = updatedEvents
+                saveEvents(prefs, events, "saved_events_v2")
+            }
+
+            prefs.edit().putString("last_daily_repeat_date", currentDayStr).apply()
+        }
+    }
+
     LaunchedEffect(focusedTask) {
         val currentFocus = focusedTask
         if (currentFocus != null) {
@@ -478,7 +540,8 @@ fun LauncherScreen(
             userCategories = loadUserCategories(prefs)
             todos = loadTodos(prefs, "saved_todos")
             completedTodos = loadTodos(prefs, "completed_todos")
-            events = loadEvents(prefs)
+            events = loadEvents(prefs, "saved_events_v2")
+                completedEvents = loadEvents(prefs, "completed_events_v2")
             savedWorkSecondsToday = checkAndLoadTodayWorkSeconds(prefs, todayKey)
             displayedWorkSeconds = savedWorkSecondsToday
             showMusicPlayer = prefs.getBoolean("cfg_show_music", false)
@@ -547,7 +610,8 @@ fun LauncherScreen(
                 userCategories = loadUserCategories(prefs)
                 todos = loadTodos(prefs, "saved_todos")
                 completedTodos = loadTodos(prefs, "completed_todos")
-                events = loadEvents(prefs)
+                events = loadEvents(prefs, "saved_events_v2")
+                completedEvents = loadEvents(prefs, "completed_events_v2")
                 savedWorkSecondsToday = checkAndLoadTodayWorkSeconds(prefs, todayKey)
                 displayedWorkSeconds = savedWorkSecondsToday
                 android.widget.Toast.makeText(context, "Restored tasks, events & analytics from local backup", android.widget.Toast.LENGTH_SHORT).show()
@@ -701,7 +765,8 @@ fun LauncherScreen(
                         userCategories = loadUserCategories(prefs)
                         todos = loadTodos(prefs, "saved_todos")
                         completedTodos = loadTodos(prefs, "completed_todos")
-                        events = loadEvents(prefs)
+                        events = loadEvents(prefs, "saved_events_v2")
+                completedEvents = loadEvents(prefs, "completed_events_v2")
                         savedWorkSecondsToday = checkAndLoadTodayWorkSeconds(prefs, todayKey)
                         displayedWorkSeconds = savedWorkSecondsToday
                         android.widget.Toast.makeText(context, "All data restored successfully!", android.widget.Toast.LENGTH_SHORT).show()
@@ -722,15 +787,25 @@ fun LauncherScreen(
             "COMPLETED" -> {
                 CompletedTasksScreen(
                     completedTodos = completedTodos,
+                    completedEvents = completedEvents,
                     onRestoreTask = { item ->
                         completedTodos = completedTodos.filter { it.id != item.id }
                         todos = listOf(item.copy(completedAtMs = 0L)) + todos
                         saveTodos(prefs, "completed_todos", completedTodos)
                         saveTodos(prefs, "saved_todos", todos)
                     },
+                    onRestoreEvent = { ev ->
+                        completedEvents = completedEvents.filter { it.id != ev.id }
+                        events = (events + ev.copy(isCompleted = false, completedAtMs = 0L))
+                            .sortedBy { parseTimeToMinutes(it.startTime) }
+                        saveEvents(prefs, completedEvents, "completed_events_v2")
+                        saveEvents(prefs, events, "saved_events_v2")
+                    },
                     onClearAll = {
                         completedTodos = emptyList()
+                        completedEvents = emptyList()
                         saveTodos(prefs, "completed_todos", completedTodos)
+                        saveEvents(prefs, completedEvents, "completed_events_v2")
                     },
                     onClose = { showCompletedModal = false }
                 )
@@ -990,6 +1065,9 @@ fun LauncherScreen(
                                         .border(1.dp, Color.White.copy(alpha = 0.35f), CircleShape)
                                         .clickable {
                                             newTitleText = ""
+                                            newIsDailyRepeat = false
+                                            newReminderMode = "OFF"
+                                            newReminderTime = "11:00"
                                             isCreatingEvent = (homeViewMode == "TIMELINE")
                                             showNewItemModal = true
                                         }
@@ -1013,7 +1091,7 @@ fun LauncherScreen(
                                         .padding(horizontal = 11.dp, vertical = 6.5.dp)
                                 ) {
                                     Text(
-                                        text = "Done (${completedTodos.size})",
+                                        text = "Done (${completedTodos.size + completedEvents.size})",
                                         color = Color.White.copy(alpha = 0.8f),
                                         fontSize = 11.sp,
                                         fontWeight = FontWeight.Medium
@@ -1099,7 +1177,13 @@ fun LauncherScreen(
                                         .size(30.dp)
                                         .clip(CircleShape)
                                         .background(if (showMusicPlayer) Color.White else Color(0xFF1A1A1A))
-                                        .clickable { showMusicPlayer = !showMusicPlayer }
+                                        .clickable {
+                                        showMusicPlayer = !showMusicPlayer
+                                        if (showMusicPlayer) {
+                                            isSearchExpanded = false
+                                            quickAppSearchQuery = ""
+                                        }
+                                    }
                                 ) {
                                     Text(
                                         text = "♪",
@@ -1175,13 +1259,25 @@ fun LauncherScreen(
                                         val isActivelyWorkingThisJob = isSelectedJob && isWorkTimerRunning
                                         val ageDays = ((System.currentTimeMillis() - item.createdAtMs) / (1000L * 60 * 60 * 24)).toInt()
                                         val ageTag = if (ageDays >= 3) " · ${ageDays}d old" else ""
+                                        val repeatTag = if (item.isDailyRepeat) " · ↻ Daily" else ""
                                         val blockerTag = if (item.blocker != "None") " · ${item.blocker}" else ""
                                         val statusTag = if (isActivelyWorkingThisJob) " · Working now" else ""
 
+                                        val nowMins = currentDateTime.hour * 60 + currentDateTime.minute
+                                        val reminderBadgeText = if (isActivelyWorkingThisJob) {
+                                            ""
+                                        } else when {
+                                            item.reminderTime == "ALWAYS" -> "Focus!"
+                                            item.reminderTime.isNotBlank() && nowMins >= parseTimeToMinutes(item.reminderTime) -> "Do Now!"
+                                            ageDays >= 1 -> "Finish!"
+                                            else -> ""
+                                        }
+
                                         MinimalTaskRow(
                                             title = item.text,
-                                            subtitle = "${item.category} · ${item.plannedMinutes}m$statusTag$ageTag$blockerTag",
+                                            subtitle = "${item.category} · ${item.plannedMinutes}m$repeatTag$statusTag$ageTag$blockerTag",
                                             isWorkingTask = isActivelyWorkingThisJob,
+                                            reminderBadge = reminderBadgeText,
                                             pulseAlpha = pulseAlpha,
                                             pulseScale = pulseScale,
                                             showDot = true,
@@ -1206,6 +1302,8 @@ fun LauncherScreen(
                                                 editTodoCategory = item.category
                                                 editTodoPlannedMins = item.plannedMinutes
                                                 editTodoBlocker = item.blocker
+                                                editTodoDailyRepeat = item.isDailyRepeat
+                                                editTodoReminderTime = item.reminderTime
                                             },
                                             onDelete = {
                                                 todos = todos.filter { it.id != item.id }
@@ -1219,16 +1317,22 @@ fun LauncherScreen(
                                     events = events,
                                     pendingTodos = todos,
                                     onToggleEventComplete = { ev ->
-                                        events = events.map {
-                                            if (it.id == ev.id) it.copy(isCompleted = !it.isCompleted) else it
-                                        }
-                                        saveEvents(prefs, events)
+                                        val archivedEv = ev.copy(
+                                            isCompleted = true,
+                                            completedAtMs = System.currentTimeMillis()
+                                        )
+                                        events = events.filter { it.id != ev.id }
+                                        completedEvents = listOf(archivedEv) + completedEvents
+                                        saveEvents(prefs, events, "saved_events_v2")
+                                        saveEvents(prefs, completedEvents, "completed_events_v2")
+                                        incrementDailyStat(prefs, "completed_count_${LocalDate.now()}")
                                     },
                                     onEditEvent = { ev ->
                                         editingEvent = ev
                                         editEventTitle = ev.title
                                         editEventStart = ev.startTime
                                         editEventEnd = ev.endTime
+                                        editEventDailyRepeat = ev.isDailyRepeat
                                     },
                                     onDeleteEvent = { ev ->
                                         events = events.filter { it.id != ev.id }
@@ -1262,9 +1366,9 @@ fun LauncherScreen(
                             .align(Alignment.BottomCenter)
                             .fillMaxWidth()
                     ) {
-                        // Instant Matching Apps Pop-Up (Shows Both Personal & Work Profile Apps)
+                        // Instant Matching Apps Pop-Up (Hidden when Music Widget is open)
                         AnimatedVisibility(
-                            visible = quickFilteredApps.isNotEmpty(),
+                            visible = !showMusicPlayer && quickFilteredApps.isNotEmpty(),
                             enter = fadeIn(tween(160)) + expandVertically(tween(180)),
                             exit = fadeOut(tween(140)) + shrinkVertically(tween(150))
                         ) {
@@ -1326,7 +1430,12 @@ fun LauncherScreen(
                             }
                         }
 
-                        // Floating Search Button -> Smoothly Expands into App Search Bar
+                        // Floating Search Button -> Smoothly Expands into App Search Bar (Hidden while Music Widget is open)
+                        AnimatedVisibility(
+                            visible = !showMusicPlayer,
+                            enter = fadeIn(tween(180)) + expandVertically(tween(200)),
+                            exit = fadeOut(tween(140)) + shrinkVertically(tween(160))
+                        ) {
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -1436,8 +1545,9 @@ fun LauncherScreen(
                                 )
                             }
                         }
+                        }
 
-                        Spacer(modifier = Modifier.height(22.dp))
+                        Spacer(modifier = Modifier.height(if (showMusicPlayer) 8.dp else 22.dp))
 
                         // 4 Bottom Dock Icons (Dialer, Messages, World/Browser, Custom App)
                         Row(
@@ -1611,6 +1721,25 @@ fun LauncherScreen(
                                 modifier = Modifier.weight(1f)
                             )
                         }
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .clip(CircleShape)
+                                    .background(if (newIsDailyRepeat) Color.White else Color(0xFF262626))
+                                    .clickable { newIsDailyRepeat = !newIsDailyRepeat }
+                                    .padding(horizontal = 12.dp, vertical = 6.dp)
+                            ) {
+                                Text(
+                                    text = if (newIsDailyRepeat) "↻ Repeat Daily: ON" else "↻ Repeat Daily: OFF",
+                                    color = if (newIsDailyRepeat) Color.Black else Color.White,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                        }
                     } else {
                         Text(
                             text = "CATEGORY (USER-CREATED)",
@@ -1704,6 +1833,72 @@ fun LauncherScreen(
                                 }
                             }
                         }
+
+                        // Repeat Daily + Angry Face Focus Reminder Controls
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .clip(CircleShape)
+                                    .background(if (newIsDailyRepeat) Color.White else Color(0xFF262626))
+                                    .clickable { newIsDailyRepeat = !newIsDailyRepeat }
+                                    .padding(horizontal = 11.dp, vertical = 6.dp)
+                            ) {
+                                Text(
+                                    text = if (newIsDailyRepeat) "↻ Daily: ON" else "↻ Daily: OFF",
+                                    color = if (newIsDailyRepeat) Color.Black else Color.White,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                modifier = Modifier
+                                    .clip(CircleShape)
+                                    .background(if (newReminderMode != "OFF") Color.White else Color(0xFF262626))
+                                    .clickable {
+                                        newReminderMode = when (newReminderMode) {
+                                            "OFF" -> "ALWAYS"
+                                            "ALWAYS" -> "TIME"
+                                            else -> "OFF"
+                                        }
+                                    }
+                                    .padding(horizontal = 11.dp, vertical = 6.dp)
+                            ) {
+                                AngryFaceVectorIcon(tint = if (newReminderMode != "OFF") Color.Black else Color.White.copy(alpha = 0.8f))
+                                Text(
+                                    text = when (newReminderMode) {
+                                        "ALWAYS" -> "Nag Always"
+                                        "TIME" -> "Nag At Time"
+                                        else -> "Reminder: OFF"
+                                    },
+                                    color = if (newReminderMode != "OFF") Color.Black else Color.White,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                        }
+
+                        if (newReminderMode == "TIME") {
+                            OutlinedTextField(
+                                value = newReminderTime,
+                                onValueChange = { newReminderTime = it },
+                                label = { Text("Remind after (24h e.g. 11:00)", fontSize = 11.sp) },
+                                singleLine = true,
+                                shape = RoundedCornerShape(14.dp),
+                                colors = OutlinedTextFieldDefaults.colors(
+                                    focusedTextColor = Color.White,
+                                    unfocusedTextColor = Color.White,
+                                    focusedBorderColor = Color.White,
+                                    unfocusedBorderColor = Color.White.copy(alpha = 0.25f)
+                                ),
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        }
                     }
                 }
             },
@@ -1723,7 +1918,8 @@ fun LauncherScreen(
                                     val newEv = EventItem(
                                         title = newTitleText.trim(),
                                         startTime = cleanStart,
-                                        endTime = cleanEnd
+                                        endTime = cleanEnd,
+                                        isDailyRepeat = newIsDailyRepeat
                                     )
                                     events = (events + newEv).sortedBy { parseTimeToMinutes(it.startTime) }
                                     saveEvents(prefs, events)
@@ -1736,10 +1932,17 @@ fun LauncherScreen(
                                         showAddCategoryDialog = true
                                     } else {
                                         val chosenCat = userCategories.getOrElse(selectedCategoryIndex) { userCategories.first() }.name
+                                        val remVal = when (newReminderMode) {
+                                            "ALWAYS" -> "ALWAYS"
+                                            "TIME" -> newReminderTime.trim().ifBlank { "11:00" }
+                                            else -> ""
+                                        }
                                         val newItem = TodoItem(
                                             text = newTitleText.trim(),
                                             category = chosenCat,
-                                            plannedMinutes = PLANNED_MINUTES_OPTIONS[selectedPlannedIndex]
+                                            plannedMinutes = PLANNED_MINUTES_OPTIONS[selectedPlannedIndex],
+                                            isDailyRepeat = newIsDailyRepeat,
+                                            reminderTime = remVal
                                         )
                                         todos = listOf(newItem) + todos
                                         if (currentJobId == null) {
@@ -1958,6 +2161,43 @@ fun LauncherScreen(
                     ) {
                         Text("Blocker: $editTodoBlocker (Tap to change)", color = Color.White, fontSize = 11.5.sp)
                     }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(CircleShape)
+                                .background(if (editTodoDailyRepeat) Color.White else Color(0xFF262626))
+                                .clickable { editTodoDailyRepeat = !editTodoDailyRepeat }
+                                .padding(horizontal = 10.dp, vertical = 8.dp)
+                        ) {
+                            Text(
+                                text = if (editTodoDailyRepeat) "↻ Daily: ON" else "↻ Daily: OFF",
+                                color = if (editTodoDailyRepeat) Color.Black else Color.White,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(CircleShape)
+                                .background(if (editTodoReminderTime.isNotBlank()) Color.White else Color(0xFF262626))
+                                .clickable {
+                                    editTodoReminderTime = if (editTodoReminderTime.isBlank()) "ALWAYS" else ""
+                                }
+                                .padding(horizontal = 10.dp, vertical = 8.dp)
+                        ) {
+                            AngryFaceVectorIcon(tint = if (editTodoReminderTime.isNotBlank()) Color.Black else Color.White.copy(alpha = 0.8f))
+                            Text(
+                                text = if (editTodoReminderTime.isNotBlank()) "Nag: ON" else "Nag: OFF",
+                                color = if (editTodoReminderTime.isNotBlank()) Color.Black else Color.White,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
                 }
             },
             confirmButton = {
@@ -1974,7 +2214,9 @@ fun LauncherScreen(
                                             text = editTodoText.trim(),
                                             category = editTodoCategory,
                                             plannedMinutes = editTodoPlannedMins,
-                                            blocker = editTodoBlocker
+                                            blocker = editTodoBlocker,
+                                            isDailyRepeat = editTodoDailyRepeat,
+                                            reminderTime = editTodoReminderTime
                                         )
                                     } else it
                                 }
@@ -2047,6 +2289,20 @@ fun LauncherScreen(
                             modifier = Modifier.weight(1f)
                         )
                     }
+                    Box(
+                        modifier = Modifier
+                            .clip(CircleShape)
+                            .background(if (editEventDailyRepeat) Color.White else Color(0xFF262626))
+                            .clickable { editEventDailyRepeat = !editEventDailyRepeat }
+                            .padding(horizontal = 12.dp, vertical = 6.dp)
+                    ) {
+                        Text(
+                            text = if (editEventDailyRepeat) "↻ Repeat Daily: ON" else "↻ Repeat Daily: OFF",
+                            color = if (editEventDailyRepeat) Color.Black else Color.White,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
                 }
             },
             confirmButton = {
@@ -2062,7 +2318,8 @@ fun LauncherScreen(
                                         it.copy(
                                             title = editEventTitle.trim(),
                                             startTime = editEventStart.trim().ifBlank { "12:00" },
-                                            endTime = editEventEnd.trim()
+                                            endTime = editEventEnd.trim(),
+                                            isDailyRepeat = editEventDailyRepeat
                                         )
                                     } else it
                                 }.sortedBy { parseTimeToMinutes(it.startTime) }
@@ -2313,11 +2570,12 @@ fun TimelineEventsList(
         }
 
         itemsIndexed(sortedEvents, key = { _, ev -> "tl_${ev.id}" }) { index, event ->
-            val timeRangeLabel = if (event.endTime.isNotBlank()) {
+            val baseRange = if (event.endTime.isNotBlank()) {
                 "${event.startTime} ~ ${event.endTime}"
             } else {
                 event.startTime
             }
+            val timeRangeLabel = if (event.isDailyRepeat) "$baseRange · ↻ Daily" else baseRange
 
             Row(
                 modifier = Modifier
@@ -2532,6 +2790,7 @@ fun MinimalTaskRow(
     title: String,
     subtitle: String,
     isWorkingTask: Boolean,
+    reminderBadge: String = "",
     pulseAlpha: Float,
     pulseScale: Float,
     showDot: Boolean,
@@ -2595,6 +2854,32 @@ fun MinimalTaskRow(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
+        }
+
+        if (reminderBadge.isNotBlank()) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                modifier = Modifier
+                    .padding(end = 6.dp)
+                    .alpha(0.65f + (pulseAlpha * 0.35f))
+                    .clip(CircleShape)
+                    .background(Color(0xFF222222))
+                    .border(1.dp, Color.White.copy(alpha = 0.45f), CircleShape)
+                    .combinedClickable(
+                        onClick = onToggleWorkThisTask,
+                        onLongClick = onLongPress
+                    )
+                    .padding(horizontal = 8.dp, vertical = 4.dp)
+            ) {
+                AngryFaceVectorIcon(tint = Color.White.copy(alpha = 0.9f))
+                Text(
+                    text = reminderBadge,
+                    color = Color.White.copy(alpha = 0.9f),
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.Bold
+                )
+            }
         }
 
         IconButton(
@@ -2800,11 +3085,14 @@ fun getWorkoutForTask(task: TodoItem?): Pair<String, List<String>> {
 @Composable
 fun CompletedTasksScreen(
     completedTodos: List<TodoItem>,
+    completedEvents: List<EventItem>,
     onRestoreTask: (TodoItem) -> Unit,
+    onRestoreEvent: (EventItem) -> Unit,
     onClearAll: () -> Unit,
     onClose: () -> Unit
 ) {
     val timeFormatter = remember { DateTimeFormatter.ofPattern("dd MMM, hh:mm a", Locale.ENGLISH) }
+    val totalCompleted = completedTodos.size + completedEvents.size
 
     Column(
         modifier = Modifier
@@ -2819,13 +3107,13 @@ fun CompletedTasksScreen(
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text(
-                text = "Completed (${completedTodos.size})",
+                text = "Completed ($totalCompleted)",
                 color = Color.White,
                 fontSize = 20.sp,
                 fontWeight = FontWeight.Bold
             )
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                if (completedTodos.isNotEmpty()) {
+                if (totalCompleted > 0) {
                     Box(
                         modifier = Modifier
                             .clip(CircleShape)
@@ -2851,50 +3139,116 @@ fun CompletedTasksScreen(
 
         Spacer(modifier = Modifier.height(16.dp))
 
-        if (completedTodos.isEmpty()) {
+        if (totalCompleted == 0) {
             Text(
-                text = "No completed tasks yet. Single-tap any task title on the home screen to complete and archive it.",
+                text = "No completed tasks or timeline events yet. Single-tap any task or timeline event to complete and archive it.",
                 color = Color.White.copy(alpha = 0.45f),
                 fontSize = 14.sp
             )
         } else {
             LazyColumn(modifier = Modifier.fillMaxSize()) {
-                items(completedTodos, key = { "done_${it.id}" }) { item ->
-                    val completedTimeStr = remember(item.completedAtMs) {
-                        if (item.completedAtMs > 0L) {
-                            Instant.ofEpochMilli(item.completedAtMs)
-                                .atZone(ZoneId.systemDefault())
-                                .format(timeFormatter)
-                        } else "Completed"
+                if (completedTodos.isNotEmpty()) {
+                    item {
+                        Text(
+                            text = "TASKS (${completedTodos.size})",
+                            color = Color.White.copy(alpha = 0.5f),
+                            fontSize = 10.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            letterSpacing = 1.sp,
+                            modifier = Modifier.padding(bottom = 6.dp)
+                        )
                     }
-
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(vertical = 10.dp)
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = "✓ ${item.text}",
-                                color = Color.White,
-                                fontSize = 16.sp,
-                                fontWeight = FontWeight.Medium
-                            )
-                            Spacer(modifier = Modifier.height(2.dp))
-                            Text(
-                                text = "$completedTimeStr · ${item.category} · ${item.plannedMinutes}m",
-                                color = Color.White.copy(alpha = 0.5f),
-                                fontSize = 11.5.sp
-                            )
+                    items(completedTodos, key = { "done_${it.id}" }) { item ->
+                        val completedTimeStr = remember(item.completedAtMs) {
+                            if (item.completedAtMs > 0L) {
+                                Instant.ofEpochMilli(item.completedAtMs)
+                                    .atZone(ZoneId.systemDefault())
+                                    .format(timeFormatter)
+                            } else "Completed"
                         }
-                        IconButton(onClick = { onRestoreTask(item) }) {
-                            Icon(
-                                imageVector = Icons.Default.Refresh,
-                                contentDescription = "Restore to Active",
-                                tint = Color.White.copy(alpha = 0.75f),
-                                modifier = Modifier.size(18.dp)
-                            )
+
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 10.dp)
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "✓ ${item.text}",
+                                    color = Color.White,
+                                    fontSize = 16.sp,
+                                    fontWeight = FontWeight.Medium
+                                )
+                                Spacer(modifier = Modifier.height(2.dp))
+                                Text(
+                                    text = "$completedTimeStr · ${item.category} · ${item.plannedMinutes}m",
+                                    color = Color.White.copy(alpha = 0.5f),
+                                    fontSize = 11.5.sp
+                                )
+                            }
+                            IconButton(onClick = { onRestoreTask(item) }) {
+                                Icon(
+                                    imageVector = Icons.Default.Refresh,
+                                    contentDescription = "Restore to Active Tasks",
+                                    tint = Color.White.copy(alpha = 0.75f),
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+
+                if (completedEvents.isNotEmpty()) {
+                    item {
+                        Spacer(modifier = Modifier.height(if (completedTodos.isNotEmpty()) 14.dp else 0.dp))
+                        Text(
+                            text = "TIMELINE EVENTS (${completedEvents.size})",
+                            color = Color.White.copy(alpha = 0.5f),
+                            fontSize = 10.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            letterSpacing = 1.sp,
+                            modifier = Modifier.padding(bottom = 6.dp)
+                        )
+                    }
+                    items(completedEvents, key = { "done_ev_${it.id}" }) { ev ->
+                        val completedTimeStr = remember(ev.completedAtMs) {
+                            if (ev.completedAtMs > 0L) {
+                                Instant.ofEpochMilli(ev.completedAtMs)
+                                    .atZone(ZoneId.systemDefault())
+                                    .format(timeFormatter)
+                            } else "Completed"
+                        }
+                        val slotLabel = if (ev.endTime.isNotBlank()) "${ev.startTime} ~ ${ev.endTime}" else ev.startTime
+
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 10.dp)
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "✓ ${ev.title}",
+                                    color = Color.White,
+                                    fontSize = 16.sp,
+                                    fontWeight = FontWeight.Medium
+                                )
+                                Spacer(modifier = Modifier.height(2.dp))
+                                Text(
+                                    text = "$completedTimeStr · Timeline · $slotLabel",
+                                    color = Color.White.copy(alpha = 0.5f),
+                                    fontSize = 11.5.sp
+                                )
+                            }
+                            IconButton(onClick = { onRestoreEvent(ev) }) {
+                                Icon(
+                                    imageVector = Icons.Default.Refresh,
+                                    contentDescription = "Restore to Timeline",
+                                    tint = Color.White.copy(alpha = 0.75f),
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
                         }
                     }
                 }
@@ -3157,6 +3511,45 @@ fun AnalyticsVectorIcon(tint: Color) {
             color = tint,
             topLeft = Offset(w * 0.69f, h * 0.40f),
             size = Size(w * 0.16f, h * 0.50f)
+        )
+    }
+}
+
+@Composable
+fun AngryFaceVectorIcon(tint: Color) {
+    Canvas(modifier = Modifier.size(13.dp)) {
+        val r = size.minDimension * 0.45f
+        val c = center
+        val sw = 1.2.dp.toPx()
+        // Outer face circle
+        drawCircle(color = tint, radius = r, center = c, style = Stroke(width = sw))
+        // Furrowed angry eyebrows
+        drawLine(
+            color = tint,
+            start = Offset(c.x - r * 0.50f, c.y - r * 0.34f),
+            end = Offset(c.x - r * 0.12f, c.y - r * 0.14f),
+            strokeWidth = sw,
+            cap = StrokeCap.Round
+        )
+        drawLine(
+            color = tint,
+            start = Offset(c.x + r * 0.50f, c.y - r * 0.34f),
+            end = Offset(c.x + r * 0.12f, c.y - r * 0.14f),
+            strokeWidth = sw,
+            cap = StrokeCap.Round
+        )
+        // Eyes
+        drawCircle(color = tint, radius = 0.9.dp.toPx(), center = Offset(c.x - r * 0.30f, c.y - r * 0.04f))
+        drawCircle(color = tint, radius = 0.9.dp.toPx(), center = Offset(c.x + r * 0.30f, c.y - r * 0.04f))
+        // Angry frown arc
+        drawArc(
+            color = tint,
+            startAngle = 210f,
+            sweepAngle = 120f,
+            useCenter = false,
+            topLeft = Offset(c.x - r * 0.40f, c.y + r * 0.24f),
+            size = Size(r * 0.80f, r * 0.55f),
+            style = Stroke(width = sw, cap = StrokeCap.Round)
         )
     }
 }
@@ -3963,6 +4356,8 @@ fun saveTodos(prefs: SharedPreferences, prefKey: String, list: List<TodoItem>) {
             put("blocker", item.blocker)
             put("createdAtMs", item.createdAtMs)
             put("completedAtMs", item.completedAtMs)
+            put("isDailyRepeat", item.isDailyRepeat)
+            put("reminderTime", item.reminderTime)
         }
         array.put(obj)
     }
@@ -3985,7 +4380,9 @@ fun loadTodos(prefs: SharedPreferences, prefKey: String): List<TodoItem> {
                     plannedMinutes = obj.optInt("plannedMinutes", 30),
                     blocker = obj.optString("blocker", "None"),
                     createdAtMs = obj.optLong("createdAtMs", System.currentTimeMillis()),
-                    completedAtMs = obj.optLong("completedAtMs", 0L)
+                    completedAtMs = obj.optLong("completedAtMs", 0L),
+                    isDailyRepeat = obj.optBoolean("isDailyRepeat", false),
+                    reminderTime = obj.optString("reminderTime", "")
                 )
             )
         }
@@ -3993,7 +4390,7 @@ fun loadTodos(prefs: SharedPreferences, prefKey: String): List<TodoItem> {
     return result
 }
 
-fun saveEvents(prefs: SharedPreferences, list: List<EventItem>) {
+fun saveEvents(prefs: SharedPreferences, list: List<EventItem>, prefKey: String = "saved_events_v2") {
     val array = JSONArray()
     list.forEach { item ->
         val obj = JSONObject().apply {
@@ -4002,15 +4399,17 @@ fun saveEvents(prefs: SharedPreferences, list: List<EventItem>) {
             put("startTime", item.startTime)
             put("endTime", item.endTime)
             put("isCompleted", item.isCompleted)
+            put("completedAtMs", item.completedAtMs)
+            put("isDailyRepeat", item.isDailyRepeat)
         }
         array.put(obj)
     }
-    prefs.edit().putString("saved_events_v2", array.toString()).apply()
+    prefs.edit().putString(prefKey, array.toString()).apply()
     globalLauncherContext?.let { autoSyncPublicBackup(it, prefs) }
 }
 
-fun loadEvents(prefs: SharedPreferences): List<EventItem> {
-    val raw = prefs.getString("saved_events_v2", null) ?: return emptyList()
+fun loadEvents(prefs: SharedPreferences, prefKey: String = "saved_events_v2"): List<EventItem> {
+    val raw = prefs.getString(prefKey, null) ?: return emptyList()
     val result = mutableListOf<EventItem>()
     runCatching {
         val array = JSONArray(raw)
@@ -4022,7 +4421,9 @@ fun loadEvents(prefs: SharedPreferences): List<EventItem> {
                     title = obj.getString("title"),
                     startTime = obj.optString("startTime", "12:00"),
                     endTime = obj.optString("endTime", ""),
-                    isCompleted = obj.optBoolean("isCompleted", false)
+                    isCompleted = obj.optBoolean("isCompleted", false),
+                    completedAtMs = obj.optLong("completedAtMs", 0L),
+                    isDailyRepeat = obj.optBoolean("isDailyRepeat", false)
                 )
             )
         }
@@ -4464,6 +4865,7 @@ fun buildFullBackupJson(prefs: SharedPreferences): String {
     root.put("saved_todos", prefs.getString("saved_todos", "[]"))
     root.put("completed_todos", prefs.getString("completed_todos", "[]"))
     root.put("saved_events_v2", prefs.getString("saved_events_v2", "[]"))
+    root.put("completed_events_v2", prefs.getString("completed_events_v2", "[]"))
     root.put("work_date", prefs.getString("work_date", LocalDate.now().toString()))
     root.put("work_seconds_today", prefs.getLong("work_seconds_today", 0L))
     root.put("cfg_show_charts", prefs.getBoolean("cfg_show_charts", true))
@@ -4492,6 +4894,7 @@ fun applyFullBackupJson(prefs: SharedPreferences, jsonStr: String): Boolean {
         if (root.has("saved_todos")) editor.putString("saved_todos", root.getString("saved_todos"))
         if (root.has("completed_todos")) editor.putString("completed_todos", root.getString("completed_todos"))
         if (root.has("saved_events_v2")) editor.putString("saved_events_v2", root.getString("saved_events_v2"))
+        if (root.has("completed_events_v2")) editor.putString("completed_events_v2", root.getString("completed_events_v2"))
         if (root.has("work_date")) editor.putString("work_date", root.getString("work_date"))
         if (root.has("work_seconds_today")) editor.putLong("work_seconds_today", root.getLong("work_seconds_today"))
         if (root.has("cfg_show_charts")) editor.putBoolean("cfg_show_charts", root.getBoolean("cfg_show_charts"))
