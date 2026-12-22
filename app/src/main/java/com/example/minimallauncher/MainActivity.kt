@@ -41,7 +41,15 @@ import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.Spring
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.unit.IntOffset
+import kotlin.math.PI
+import kotlin.math.abs
+import kotlin.math.cos
+import kotlin.math.sin
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
@@ -88,6 +96,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
@@ -184,7 +194,27 @@ data class WellnessPopupData(
     val bullets: List<String>
 )
 
+data class EzraActionChip(
+    val label: String,
+    val actionId: String
+)
+
+data class EzraCoWorkerCardData(
+    val header: String,
+    val message: String,
+    val actions: List<EzraActionChip> = emptyList(),
+    val followUpYesAction: String? = null
+)
+
 var globalLauncherContext: Context? = null
+private val backupExecutor = java.util.concurrent.Executors.newSingleThreadExecutor()
+
+fun schedulePublicBackup(prefs: SharedPreferences) {
+    val ctx = globalLauncherContext ?: return
+    backupExecutor.execute {
+        autoSyncPublicBackup(ctx, prefs)
+    }
+}
 
 class MainActivity : ComponentActivity() {
     private val openHubTrigger = mutableIntStateOf(0)
@@ -265,10 +295,19 @@ fun LauncherScreen(
     var ezraEnabled by remember { mutableStateOf(prefs.getBoolean("cfg_ezra_enabled", true)) }
     var ezraQuietHours by remember { mutableStateOf(prefs.getBoolean("cfg_ezra_quiet_hours", true)) }
     var ezraApiKey by remember { mutableStateOf(prefs.getString("cfg_ezra_api_key", "") ?: "") }
+    var ezraProactiveMode by remember { mutableStateOf(prefs.getBoolean("cfg_ezra_proactive", true)) }
+    var ezraTwoWayFollowUp by remember { mutableStateOf(prefs.getBoolean("cfg_ezra_followup", true)) }
     var ezraStatusText by remember { mutableStateOf("") }
+    var ezraCoWorkerCard by remember { mutableStateOf<EzraCoWorkerCardData?>(null) }
+    var ezraPendingYesAction by remember { mutableStateOf<String?>(null) }
+    var ezraPendingSlotTaskTitle by remember { mutableStateOf<String?>(null) }
+    var ezraPendingSlotTime by remember { mutableStateOf<String?>(null) }
+    var ezraAutoListenTrigger by remember { mutableIntStateOf(0) }
     var isEzraSpeaking by remember { mutableStateOf(false) }
     var isEzraListening by remember { mutableStateOf(false) }
     var ezraRmsLevel by remember { mutableFloatStateOf(0f) }
+    val recentUnlockTimestamps = remember { mutableStateListOf<Long>() }
+    var lastDistractionNudgeMs by remember { mutableLongStateOf(0L) }
     var focusDurationMins by remember { mutableIntStateOf(prefs.getInt("cfg_focus_mins", 20)) }
 
     // Switchable Home View Mode: "TASKS" vs "TIMELINE"
@@ -414,6 +453,11 @@ fun LauncherScreen(
                             isReadingNews = false
                         } else if (utteranceId == "EZRA_END") {
                             isEzraSpeaking = false
+                        } else if (utteranceId == "EZRA_FOLLOWUP") {
+                            isEzraSpeaking = false
+                            if (ezraTwoWayFollowUp && ezraPendingYesAction != null) {
+                                ezraAutoListenTrigger += 1
+                            }
                         }
                     }
                     override fun onError(utteranceId: String?) {
@@ -584,6 +628,8 @@ fun LauncherScreen(
                 ezraEnabled = prefs.getBoolean("cfg_ezra_enabled", true)
                 ezraQuietHours = prefs.getBoolean("cfg_ezra_quiet_hours", true)
                 ezraApiKey = prefs.getString("cfg_ezra_api_key", "") ?: ""
+                ezraProactiveMode = prefs.getBoolean("cfg_ezra_proactive", true)
+                ezraTwoWayFollowUp = prefs.getBoolean("cfg_ezra_followup", true)
                 focusDurationMins = prefs.getInt("cfg_focus_mins", 20)
                 newsLanguageIsTamil = prefs.getBoolean("news_lang_tamil", false)
             }
@@ -597,7 +643,63 @@ fun LauncherScreen(
                 Lifecycle.Event.ON_RESUME -> {
                     isAppForeground = true
                     currentDateTime = LocalDateTime.now()
+                    // Instant in-memory sync from SharedPreferences so lists never appear blank
+                    val latestCats = loadUserCategories(prefs)
+                    val latestTodos = loadTodos(prefs, "saved_todos")
+                    val latestDoneTodos = loadTodos(prefs, "completed_todos")
+                    val latestEvents = loadEvents(prefs, "saved_events_v2")
+                    val latestDoneEvents = loadEvents(prefs, "completed_events_v2")
+                    if (latestCats != userCategories) userCategories = latestCats
+                    if (latestTodos != todos) todos = latestTodos
+                    if (latestDoneTodos != completedTodos) completedTodos = latestDoneTodos
+                    if (latestEvents != events) events = latestEvents
+                    if (latestDoneEvents != completedEvents) completedEvents = latestDoneEvents
                     val nowMs = System.currentTimeMillis()
+                    if (ezraEnabled && ezraProactiveMode) {
+                        // Track rolling 10-minute unlock/resume count for Micro-Distraction Catch
+                        recentUnlockTimestamps.removeAll { nowMs - it > 10 * 60_000L }
+                        recentUnlockTimestamps.add(nowMs)
+                        val hourNow = LocalTime.now().hour
+                        val minNow = LocalTime.now().minute
+                        val todayHandoverKey = "ezra_handover_shown_${LocalDate.now()}"
+                        val isAfterWork = (hourNow > 18) || (hourNow == 18 && minNow >= 30)
+
+                        if (isAfterWork && !prefs.getBoolean(todayHandoverKey, false) && ezraCoWorkerCard == null) {
+                            prefs.edit().putBoolean(todayHandoverKey, true).apply()
+                            val doneTodayCount = latestDoneTodos.count {
+                                it.completedAtMs >= LocalDate.now().atStartOfDay(ZoneId.systemDefault()).toInstant().toEpochMilli()
+                            }
+                            val h = displayedWorkSeconds / 3600
+                            val m = (displayedWorkSeconds % 3600) / 60
+                            ezraCoWorkerCard = EzraCoWorkerCardData(
+                                header = "EZRA · SHIFT HANDOVER",
+                                message = "Wrap-up: $doneTodayCount done today (${h}h ${m}m logged). ${latestTodos.size} left—roll them over and clock out?",
+                                actions = listOf(
+                                    EzraActionChip("↻ Roll Over & Clock Out", "HANDOVER"),
+                                    EzraActionChip("▶ One Last 20m Sprint", "LOCK_TOP")
+                                ),
+                                followUpYesAction = "HANDOVER"
+                            )
+                        } else if (recentUnlockTimestamps.size >= 3 &&
+                            latestTodos.isNotEmpty() &&
+                            !isWorkTimerRunning &&
+                            focusedTask == null &&
+                            (nowMs - lastDistractionNudgeMs > 20 * 60_000L) &&
+                            ezraCoWorkerCard == null
+                        ) {
+                            lastDistractionNudgeMs = nowMs
+                            val topT = latestTodos.first()
+                            ezraCoWorkerCard = EzraCoWorkerCardData(
+                                header = "EZRA · MOMENTUM CHECK",
+                                message = "Quick check—scrolling or working? Lock in 20m on "${topT.text}"?",
+                                actions = listOf(
+                                    EzraActionChip("▶ Lock In 20m", "LOCK_TOP"),
+                                    EzraActionChip("⏱ Start Timer", "START_TIMER")
+                                ),
+                                followUpYesAction = "LOCK_TOP"
+                            )
+                        }
+                    }
                     if (nowMs - lastAppRefreshMs > 30_000L) {
                         lastAppRefreshMs = nowMs
                         scope.launch(Dispatchers.IO) {
@@ -667,6 +769,10 @@ fun LauncherScreen(
     BackHandler(enabled = true) {
         when {
             activeWellnessPopup != null -> activeWellnessPopup = null
+            ezraCoWorkerCard != null -> {
+                ezraCoWorkerCard = null
+                ezraPendingYesAction = null
+            }
             focusedTask != null -> { }
             isSearchExpanded || quickAppSearchQuery.isNotEmpty() -> {
                 isSearchExpanded = false
@@ -727,8 +833,17 @@ fun LauncherScreen(
         saveTodos(prefs, "completed_todos", completedTodos)
         incrementDailyStat(prefs, "completed_count_${LocalDate.now()}")
     }
-    val speakAsEzra: (String) -> Unit = { message ->
+    // Helper to record Category-to-App pairing when user opens an app while working on a task
+    val launchAppWithEzraMemory: (AppInfo) -> Unit = { app ->
+        if (isWorkTimerRunning && activeJobItem != null) {
+            saveCategoryAppPairing(prefs, activeJobItem.category, app)
+        }
+        launchAppWithEzraMemory(app)
+    }
+
+    val speakAsEzraWithFollowUp: (String, String?) -> Unit = { message, followUpYesActionId ->
         ezraStatusText = message
+        ezraPendingYesAction = followUpYesActionId
         val hour = LocalTime.now().hour
         val inQuietHours = ezraQuietHours && (hour >= 22 || hour < 7)
         val audioMgr = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
@@ -742,42 +857,321 @@ fun LauncherScreen(
             }
             ttsEngine?.setPitch(0.92f)
             ttsEngine?.setSpeechRate(0.96f)
-            ttsEngine?.speak(message, TextToSpeech.QUEUE_FLUSH, null, "EZRA_END")
+            val uttId = if (followUpYesActionId != null && ezraTwoWayFollowUp) "EZRA_FOLLOWUP" else "EZRA_END"
+            ttsEngine?.speak(message, TextToSpeech.QUEUE_FLUSH, null, uttId)
         }
     }
 
+    val speakAsEzra: (String) -> Unit = { message ->
+        speakAsEzraWithFollowUp(message, null)
+    }
+
+    // Co-Worker Helper: Ripple-Shift remaining timeline events by +30m
+    val pushTimelineByMinutes: (Int) -> Int = { shiftMins ->
+        val nowMins = LocalTime.now().hour * 60 + LocalTime.now().minute
+        var shiftedCount = 0
+        val updated = events.map { ev ->
+            val sMins = parseTimeToMinutes(ev.startTime)
+            if (sMins >= nowMins - 30) {
+                shiftedCount += 1
+                val newStart = formatMinutesTo24h(sMins + shiftMins)
+                val newEnd = if (ev.endTime.isNotBlank()) formatMinutesTo24h(parseTimeToMinutes(ev.endTime) + shiftMins) else ""
+                ev.copy(startTime = newStart, endTime = newEnd)
+            } else ev
+        }.sortedBy { parseTimeToMinutes(it.startTime) }
+        if (shiftedCount > 0) {
+            events = updated
+            saveEvents(prefs, events, "saved_events_v2")
+        }
+        shiftedCount
+    }
+
+    // Co-Worker Helper: Smart Free-Time Matching (Find next open gap and fit a pending task)
+    val slotBestTaskIntoNextGap: () -> String = {
+        val nowMins = LocalTime.now().hour * 60 + LocalTime.now().minute
+        val gap = findNextFreeTimeGap(events, nowMins)
+        val fittingTask = todos.find { it.plannedMinutes <= gap.second } ?: todos.firstOrNull()
+        if (fittingTask != null) {
+            val slotStart = formatMinutesTo24h(gap.first)
+            val slotEnd = formatMinutesTo24h(gap.first + fittingTask.plannedMinutes)
+            val newEv = EventItem(title = fittingTask.text, startTime = slotStart, endTime = slotEnd)
+            events = (events + newEv).sortedBy { parseTimeToMinutes(it.startTime) }
+            saveEvents(prefs, events, "saved_events_v2")
+            homeViewMode = "TIMELINE"
+            "Slotted ${fittingTask.text} from $slotStart to $slotEnd."
+        } else {
+            "No pending tasks left to slot into your timeline."
+        }
+    }
+
+    // Co-Worker Helper: Energy-Aware Recommended Task (Peak -> High-Impact; Slump -> Quick Admin)
+    val pickEnergyAwareTask: () -> Pair<TodoItem?, String> = {
+        val (peakH, slumpH) = detectPeakAndSlumpHours(completedTodos)
+        val curH = LocalTime.now().hour
+        val highImpactSet = userCategories.filter { it.isHighImpact }.map { it.name.lowercase(Locale.ENGLISH) }.toSet()
+        val isSlump = (curH in slumpH..(slumpH + 1)) || (curH in 14..15)
+        val isPeak = (curH in peakH..(peakH + 2)) || (curH in 9..11)
+        when {
+            todos.isEmpty() -> null to "CLEAR"
+            isSlump -> {
+                val quickAdmin = todos.find { it.plannedMinutes <= 30 && !highImpactSet.contains(it.category.lowercase(Locale.ENGLISH)) }
+                    ?: todos.minByOrNull { it.plannedMinutes }
+                quickAdmin to "SLUMP"
+            }
+            isPeak -> {
+                val hiTask = todos.find { highImpactSet.contains(it.category.lowercase(Locale.ENGLISH)) }
+                    ?: todos.first()
+                hiTask to "PEAK"
+            }
+            else -> todos.first() to "NORMAL"
+        }
+    }
+
+    // Execute any Co-Worker Action Chip or Two-Way Voice "Yes" confirmation
+    val executeEzraCoWorkerAction: (String) -> Unit = { actionId ->
+        ezraCoWorkerCard = null
+        ezraPendingYesAction = null
+        when (actionId) {
+            "LOCK_TOP" -> {
+                val target = pickEnergyAwareTask().first ?: todos.firstOrNull()
+                if (target != null) {
+                    currentJobId = target.id
+                    prefs.edit().putString("current_job_id", target.id).apply()
+                    focusedTask = target
+                    speakAsEzra("Locking in 20 minutes on ${target.text}. Distractions off.")
+                } else {
+                    speakAsEzra("Your task list is empty right now.")
+                }
+            }
+            "START_TIMER" -> {
+                val target = pickEnergyAwareTask().first ?: todos.firstOrNull()
+                if (target != null) {
+                    currentJobId = target.id
+                    prefs.edit().putString("current_job_id", target.id).apply()
+                }
+                toggleWorkTimer(true)
+                speakAsEzra("Timer started${if (target != null) " on ${target.text}" else ""}. Let's roll.")
+            }
+            "SLOT_GAP" -> {
+                val msg = slotBestTaskIntoNextGap()
+                speakAsEzra(msg)
+            }
+            "SLOT_PENDING_TASK" -> {
+                val title = ezraPendingSlotTaskTitle
+                val timeStr = ezraPendingSlotTime
+                ezraPendingSlotTaskTitle = null
+                ezraPendingSlotTime = null
+                if (!title.isNullOrBlank()) {
+                    val startMins = if (!timeStr.isNullOrBlank()) (parseTimeToMinutes(timeStr) - 30).coerceAtLeast(0) else (LocalTime.now().hour * 60 + LocalTime.now().minute + 10)
+                    val ev = EventItem(title = title, startTime = formatMinutesTo24h(startMins), endTime = formatMinutesTo24h(startMins + 30))
+                    events = (events + ev).sortedBy { parseTimeToMinutes(it.startTime) }
+                    saveEvents(prefs, events, "saved_events_v2")
+                    homeViewMode = "TIMELINE"
+                    speakAsEzra("Blocked 30 minutes for $title at ${ev.startTime}.")
+                }
+            }
+            "PUSH_DAY" -> {
+                val count = pushTimelineByMinutes(30)
+                if (count > 0) {
+                    homeViewMode = "TIMELINE"
+                    speakAsEzra("Pushed $count upcoming timeline ${if (count == 1) "event" else "events"} forward by 30 minutes.")
+                } else {
+                    speakAsEzra("No upcoming events left to shift today.")
+                }
+            }
+            "SPLIT_STALE" -> {
+                val nowMs = System.currentTimeMillis()
+                val stale = todos.firstOrNull { (nowMs - it.createdAtMs) >= 3L * 24 * 3600 * 1000 } ?: todos.firstOrNull()
+                if (stale != null) {
+                    todos = todos.map {
+                        if (it.id == stale.id) it.copy(plannedMinutes = 20, createdAtMs = nowMs) else it
+                    }
+                    saveTodos(prefs, "saved_todos", todos)
+                    currentJobId = stale.id
+                    prefs.edit().putString("current_job_id", stale.id).apply()
+                    toggleWorkTimer(true)
+                    speakAsEzra("Trimmed ${stale.text} to a quick 20-minute first step and started the clock.")
+                }
+            }
+            "HANDOVER" -> {
+                if (isWorkTimerRunning) toggleWorkTimer(false)
+                val nowMs = System.currentTimeMillis()
+                if (todos.isNotEmpty()) {
+                    todos = todos.map { it.copy(createdAtMs = nowMs) }
+                    saveTodos(prefs, "saved_todos", todos)
+                }
+                val h = displayedWorkSeconds / 3600
+                val m = (displayedWorkSeconds % 3600) / 60
+                speakAsEzra("Shift handover complete. Logged ${h}h ${m}m today and rolled ${todos.size} items cleanly to tomorrow. Rest well!")
+            }
+            "OPEN_PAIRED_APP" -> {
+                val targetCat = (activeJobItem ?: pickEnergyAwareTask().first)?.category
+                val pairedKey = if (targetCat != null) loadCategoryAppPairing(prefs, targetCat) else null
+                val appMatch = if (pairedKey != null) installedApps.find { it.uniqueKey == pairedKey } else null
+                if (appMatch != null) {
+                    speakAsEzra("Opening your paired app, ${appMatch.label}.")
+                    launchAppInfo(context, appMatch)
+                } else {
+                    speakAsEzra("No paired app learned for $targetCat yet. Open any app while working and I'll remember it.")
+                }
+            }
+        }
+    }
+
+    // Smart Co-Worker Standup Card (Triggered on Long-Press of Ezra instead of a generic welcome)
     val runEzraDailyBriefing: () -> Unit = {
         val hour = LocalTime.now().hour
-        val greeting = when {
-            hour < 12 -> listOf("Morning! Hope you're feeling sharp.", "Good morning! Ready to roll?", "Hey, morning! Let's make today count.").random()
-            hour < 17 -> listOf("Hey there! How's the day treating you?", "Good afternoon! Still going strong?", "Hey! Quick check-in on your day.").random()
-            else -> listOf("Evening! Winding down or pushing through?", "Hey, good evening! Let's see where we stand.", "Good evening! You've been putting in the work.").random()
+        val minNow = LocalTime.now().minute
+        val nowMins = hour * 60 + minNow
+        val nowMs = System.currentTimeMillis()
+
+        val (recommendedTask, energyMode) = pickEnergyAwareTask()
+        val staleTask = todos.firstOrNull { (nowMs - it.createdAtMs) >= 3L * 24 * 3600 * 1000 }
+        val overdueEvent = events.firstOrNull {
+            val endM = if (it.endTime.isNotBlank()) parseTimeToMinutes(it.endTime) else parseTimeToMinutes(it.startTime) + 30
+            nowMins > endM + 10
         }
-        val pendingCount = todos.size
-        val nextEv = events.sortedBy { parseTimeToMinutes(it.startTime) }.firstOrNull()
-        val workedH = displayedWorkSeconds / 3600
-        val workedM = (displayedWorkSeconds % 3600) / 60
-        val sb = StringBuilder("$greeting ")
-        if (pendingCount == 0) {
-            sb.append("Your list is totally clear right now—nice work. ")
-        } else {
-            sb.append("You've got $pendingCount ${if (pendingCount == 1) "thing" else "things"} left, starting with ${todos.first().text}. ")
+        val nextGap = findNextFreeTimeGap(events, nowMins)
+        val pairedAppKey = recommendedTask?.let { loadCategoryAppPairing(prefs, it.category) }
+        val pairedApp = pairedAppKey?.let { key -> installedApps.find { it.uniqueKey == key } }
+
+        val chips = mutableListOf<EzraActionChip>()
+        val header: String
+        val msg: String
+        val yesAction: String?
+
+        when {
+            hour >= 18 && minNow >= 30 -> {
+                val doneToday = completedTodos.count {
+                    it.completedAtMs >= LocalDate.now().atStartOfDay(ZoneId.systemDefault()).toInstant().toEpochMilli()
+                }
+                val h = displayedWorkSeconds / 3600
+                val m = (displayedWorkSeconds % 3600) / 60
+                header = "EZRA · SHIFT HANDOVER"
+                msg = "Done: $doneToday tasks (${h}h ${m}m). ${todos.size} remaining—want me to roll them over and clock out?"
+                chips.add(EzraActionChip("↻ Roll Over & Clock Out", "HANDOVER"))
+                if (recommendedTask != null) chips.add(EzraActionChip("▶ 20m Sprint", "LOCK_TOP"))
+                yesAction = "HANDOVER"
+            }
+            staleTask != null -> {
+                val daysOld = ((nowMs - staleTask.createdAtMs) / (1000L * 60 * 60 * 24)).toInt()
+                header = "EZRA · STALE TASK INTERVENTION"
+                msg = ""${staleTask.text}" has sat for ${daysOld}d. Split it into a quick 20-minute first step right now?"
+                chips.add(EzraActionChip("✂ Split 20m Step", "SPLIT_STALE"))
+                chips.add(EzraActionChip("▶ Lock In 20m", "LOCK_TOP"))
+                if (events.isNotEmpty()) chips.add(EzraActionChip("⏱ Push Day +30m", "PUSH_DAY"))
+                yesAction = "SPLIT_STALE"
+            }
+            overdueEvent != null -> {
+                header = "EZRA · TIMELINE RECOVERY"
+                msg = "Running behind "${overdueEvent.title}". Want me to push your remaining timeline forward by 30 minutes?"
+                chips.add(EzraActionChip("⏱ Push Day +30m", "PUSH_DAY"))
+                if (recommendedTask != null) chips.add(EzraActionChip("▶ Lock In 20m", "LOCK_TOP"))
+                yesAction = "PUSH_DAY"
+            }
+            recommendedTask != null -> {
+                header = when (energyMode) {
+                    "PEAK" -> "EZRA · PEAK FOCUS WINDOW"
+                    "SLUMP" -> "EZRA · QUICK WIN ROUTING"
+                    else -> "EZRA · CO-WORKER STANDUP"
+                }
+                val gapStr = formatMinutesTo24h(nextGap.first)
+                msg = when (energyMode) {
+                    "PEAK" -> "Peak focus window! Jump on high-impact "${recommendedTask.text}" (${recommendedTask.plannedMinutes}m)?"
+                    "SLUMP" -> "Afternoon dip—keep momentum with a quick win: "${recommendedTask.text}" (${recommendedTask.plannedMinutes}m)?"
+                    else -> "Next open slot is $gapStr (${nextGap.second}m). Knock out "${recommendedTask.text}" now?"
+                }
+                chips.add(EzraActionChip("▶ Lock In 20m", "LOCK_TOP"))
+                chips.add(EzraActionChip("📅 Slot at $gapStr", "SLOT_GAP"))
+                if (pairedApp != null) {
+                    chips.add(EzraActionChip("↗ ${pairedApp.label.take(10)}", "OPEN_PAIRED_APP"))
+                } else if (events.isNotEmpty()) {
+                    chips.add(EzraActionChip("⏱ Push +30m", "PUSH_DAY"))
+                }
+                yesAction = "LOCK_TOP"
+            }
+            else -> {
+                header = "EZRA · ALL CLEAR"
+                msg = "Your task list is completely clear! Tap Ezra to add something by voice, or enjoy the breathing room."
+                yesAction = null
+            }
         }
-        if (nextEv != null) {
-            sb.append("Also, ${nextEv.title} is coming up at ${nextEv.startTime}. ")
-        }
-        if (workedH > 0 || workedM > 0) {
-            sb.append("You've logged ${if (workedH > 0) "$workedH hours and " else ""}$workedM minutes so far.")
-        } else {
-            sb.append("Whenever you're ready, just say the word and we'll start the timer.")
-        }
-        speakAsEzra(sb.toString())
+
+        ezraCoWorkerCard = EzraCoWorkerCardData(
+            header = header,
+            message = msg,
+            actions = chips,
+            followUpYesAction = yesAction
+        )
+        speakAsEzraWithFollowUp(msg, yesAction)
     }
 
     val handleEzraVoiceCommand: (String) -> Unit = { spoken ->
         if (spoken.isNotBlank()) {
-            val lower = spoken.lowercase(Locale.ENGLISH)
+            val lower = spoken.lowercase(Locale.ENGLISH).trim()
+            val isYes = lower in listOf("yes", "yeah", "yep", "sure", "do it", "okay", "ok", "go ahead", "start", "yes please")
+            val isNo = lower in listOf("no", "nope", "later", "cancel", "not now", "skip", "never mind")
+
             when {
+                isYes && ezraPendingYesAction != null -> {
+                    executeEzraCoWorkerAction(ezraPendingYesAction!!)
+                }
+                isNo && ezraPendingYesAction != null -> {
+                    ezraPendingYesAction = null
+                    ezraCoWorkerCard = null
+                    speakAsEzra("No problem, I'll hold off.")
+                }
+                lower.contains("push day") || lower.contains("push schedule") || lower.contains("push timeline") || lower.contains("delay schedule") -> {
+                    executeEzraCoWorkerAction("PUSH_DAY")
+                }
+                lower.contains("slot a task") || lower.contains("fill free time") || lower.contains("fill my gap") || lower.contains("what fits") -> {
+                    executeEzraCoWorkerAction("SLOT_GAP")
+                }
+                lower.contains("handover") || lower.contains("wrap up") || lower.contains("clock out") || lower.contains("end my day") -> {
+                    executeEzraCoWorkerAction("HANDOVER")
+                }
+                lower.contains("split stale") || lower.contains("first step") -> {
+                    executeEzraCoWorkerAction("SPLIT_STALE")
+                }
+                lower.startsWith("i need to ") || lower.startsWith("i have to ") || lower.startsWith("need to ") -> {
+                    // Zero-Touch Natural Voice Triage: "I need to finish the draft by 4:00"
+                    val timeMatch = Regex("(?:by|at)\s+(\d{1,2}(?::\d{2})?\s*(?:am|pm)?)", RegexOption.IGNORE_CASE).find(spoken)
+                    val parsedTime = timeMatch?.groupValues?.get(1)?.let { normalizeSpokenTimeTo24h(it) } ?: ""
+                    val title = spoken
+                        .replace(Regex("^(i\s+)?(need|have)\s+to\s+", RegexOption.IGNORE_CASE), "")
+                        .replace(Regex("(?:by|at)\s+\d{1,2}(?::\d{2})?\s*(?:am|pm)?", RegexOption.IGNORE_CASE), "")
+                        .trim()
+                    if (title.isNotBlank()) {
+                        val cat = userCategories.find { title.contains(it.name, ignoreCase = true) }?.name
+                            ?: userCategories.firstOrNull()?.name ?: "General"
+                        val newItem = TodoItem(
+                            text = title,
+                            category = cat,
+                            plannedMinutes = 30,
+                            reminderTime = parsedTime.ifBlank { "ALWAYS" }
+                        )
+                        todos = listOf(newItem) + todos
+                        saveTodos(prefs, "saved_todos", todos)
+                        incrementDailyStat(prefs, "added_count_${LocalDate.now()}")
+                        ezraPendingSlotTaskTitle = title
+                        ezraPendingSlotTime = parsedTime
+                        val reply = if (parsedTime.isNotBlank()) {
+                            "Got it—added "$title" with a $parsedTime reminder. Want me to block 30 minutes on your timeline?"
+                        } else {
+                            "Added "$title" to your list. Want me to slot 30 minutes for it on your timeline?"
+                        }
+                        ezraCoWorkerCard = EzraCoWorkerCardData(
+                            header = "EZRA · VOICE TRIAGE",
+                            message = reply,
+                            actions = listOf(
+                                EzraActionChip("📅 Block 30m", "SLOT_PENDING_TASK"),
+                                EzraActionChip("▶ Start Now", "START_TIMER")
+                            ),
+                            followUpYesAction = "SLOT_PENDING_TASK"
+                        )
+                        speakAsEzraWithFollowUp(reply, "SLOT_PENDING_TASK")
+                    }
+                }
                 lower.startsWith("add daily task") || lower.startsWith("daily task") -> {
                     val rawTitle = spoken.replace(Regex("^(add )?daily task\s*", RegexOption.IGNORE_CASE), "").trim()
                     if (rawTitle.isNotBlank()) {
@@ -873,15 +1267,7 @@ fun LauncherScreen(
                     speakAsEzra(listOf("Paused the timer. Grab some water and stretch.", "Timer's off. Take a quick breather.", "All paused. Rest up for a minute.").random())
                 }
                 lower.contains("start focus") || lower.contains("focus mode") || lower.contains("lock in") -> {
-                    val top = todos.firstOrNull()
-                    if (top != null) {
-                        currentJobId = top.id
-                        prefs.edit().putString("current_job_id", top.id).apply()
-                        focusedTask = top
-                        speakAsEzra("Locking in for 20 minutes on ${top.text}. Distractions off—you've got this.")
-                    } else {
-                        speakAsEzra("Your list is empty! Add a task first and we'll lock in.")
-                    }
+                    executeEzraCoWorkerAction("LOCK_TOP")
                 }
                 lower.startsWith("open ") -> {
                     val target = spoken.removePrefix("open ").removePrefix("Open ").trim()
@@ -892,12 +1278,12 @@ fun LauncherScreen(
                     } ?: installedApps.find { it.label.contains(cleanName, ignoreCase = true) }
                     if (appMatch != null) {
                         speakAsEzra("Opening ${appMatch.label}.")
-                        launchAppInfo(context, appMatch)
+                        launchAppWithEzraMemory(appMatch)
                     } else {
                         speakAsEzra("I couldn't find $cleanName on your phone.")
                     }
                 }
-                lower.contains("briefing") || lower.contains("status") || lower.contains("pending") || lower.contains("how am i doing") -> {
+                lower.contains("briefing") || lower.contains("standup") || lower.contains("status") || lower.contains("pending") || lower.contains("how am i doing") -> {
                     runEzraDailyBriefing()
                 }
                 lower.contains("timeline") || lower.contains("schedule") -> {
@@ -1029,6 +1415,13 @@ fun LauncherScreen(
         }
     }
 
+    LaunchedEffect(ezraAutoListenTrigger) {
+        if (ezraAutoListenTrigger > 0 && isAppForeground && ezraTwoWayFollowUp && ezraPendingYesAction != null) {
+            delay(280L)
+            triggerEzraMic()
+        }
+    }
+
 
     val activeScreenState = when {
         focusedTask != null -> "FOCUS"
@@ -1074,46 +1467,58 @@ fun LauncherScreen(
                     enableSwipeQr = enableSwipeQr,
                     ezraEnabled = ezraEnabled,
                     ezraQuietHours = ezraQuietHours,
+                    ezraProactiveMode = ezraProactiveMode,
+                    ezraTwoWayFollowUp = ezraTwoWayFollowUp,
                     ezraApiKey = ezraApiKey,
+                    onToggleEzraProactive = { enabled ->
+                        ezraProactiveMode = enabled
+                        prefs.edit().putBoolean("cfg_ezra_proactive", enabled).apply()
+                        schedulePublicBackup(prefs)
+                    },
+                    onToggleEzraFollowUp = { enabled ->
+                        ezraTwoWayFollowUp = enabled
+                        prefs.edit().putBoolean("cfg_ezra_followup", enabled).apply()
+                        schedulePublicBackup(prefs)
+                    },
                     onSaveEzraApiKey = { key ->
                         ezraApiKey = key.trim()
                         prefs.edit().putString("cfg_ezra_api_key", key.trim()).apply()
-                        autoSyncPublicBackup(context, prefs)
+                        schedulePublicBackup(prefs)
                     },
                     onToggleEzraEnabled = { enabled ->
                         ezraEnabled = enabled
                         prefs.edit().putBoolean("cfg_ezra_enabled", enabled).apply()
-                        autoSyncPublicBackup(context, prefs)
+                        schedulePublicBackup(prefs)
                     },
                     onToggleEzraQuietHours = { enabled ->
                         ezraQuietHours = enabled
                         prefs.edit().putBoolean("cfg_ezra_quiet_hours", enabled).apply()
-                        autoSyncPublicBackup(context, prefs)
+                        schedulePublicBackup(prefs)
                     },
                     onToggleWorkHoursPriority = { enabled ->
                         workHoursAutoPriority = enabled
                         prefs.edit().putBoolean("cfg_work_hours_priority", enabled).apply()
-                        autoSyncPublicBackup(context, prefs)
+                        schedulePublicBackup(prefs)
                     },
                     onToggleCharts = { enabled ->
                         showChartsWidget = enabled
                         prefs.edit().putBoolean("cfg_show_charts", enabled).apply()
-                        autoSyncPublicBackup(context, prefs)
+                        schedulePublicBackup(prefs)
                     },
                     onToggleWellness = { enabled ->
                         enableWellnessPopups = enabled
                         prefs.edit().putBoolean("cfg_wellness_popups", enabled).apply()
-                        autoSyncPublicBackup(context, prefs)
+                        schedulePublicBackup(prefs)
                     },
                     onToggleSwipeQr = { enabled ->
                         enableSwipeQr = enabled
                         prefs.edit().putBoolean("cfg_swipe_qr", enabled).apply()
-                        autoSyncPublicBackup(context, prefs)
+                        schedulePublicBackup(prefs)
                     },
                     onDeleteCategory = { catName ->
                         userCategories = userCategories.filter { !it.name.equals(catName, ignoreCase = true) }
                         saveUserCategories(prefs, userCategories)
-                        autoSyncPublicBackup(context, prefs)
+                        schedulePublicBackup(prefs)
                     },
                     onBackupExported = { msg ->
                         android.widget.Toast.makeText(context, msg, android.widget.Toast.LENGTH_SHORT).show()
@@ -1186,7 +1591,7 @@ fun LauncherScreen(
                             isSelectingCustomApp = false
                             showDrawer = false
                         } else {
-                            launchAppInfo(context, app)
+                            launchAppWithEzraMemory(app)
                             showDrawer = false
                         }
                     },
@@ -1291,7 +1696,7 @@ fun LauncherScreen(
                     Column(
                         modifier = Modifier
                             .fillMaxSize()
-                            .padding(bottom = 112.dp)
+                            .padding(bottom = 172.dp)
                     ) {
                         Spacer(modifier = Modifier.height(6.dp))
 
@@ -1717,8 +2122,9 @@ fun LauncherScreen(
                         }
                     }
 
-                    // --- BOTTOM SECTION: FLOATING SEARCH BAR (ITEM 5) + 4 BOTTOM DOCK ICONS ---
+                    // --- BOTTOM SECTION: HALF-MOON ROTARY WHEEL (BOTTOM CENTER, 3 VISIBLE SLOTS, EZRA IN CENTER) ---
                     Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
                         modifier = Modifier
                             .align(Alignment.BottomCenter)
                             .fillMaxWidth()
@@ -1745,7 +2151,7 @@ fun LauncherScreen(
                                         modifier = Modifier
                                             .fillMaxWidth()
                                             .clickable {
-                                                launchAppInfo(context, app)
+                                                launchAppWithEzraMemory(app)
                                                 quickAppSearchQuery = ""
                                                 isSearchExpanded = false
                                             }
@@ -1787,9 +2193,101 @@ fun LauncherScreen(
                             }
                         }
 
+                        // Ezra Interactive Co-Worker Action Card (Standup, Stale Intervention, Distraction Catch, Shift Handover)
+                        AnimatedVisibility(
+                            visible = ezraEnabled && ezraCoWorkerCard != null && !showMusicPlayer,
+                            enter = fadeIn(tween(180)) + expandVertically(tween(200)),
+                            exit = fadeOut(tween(140)) + shrinkVertically(tween(160))
+                        ) {
+                            val card = ezraCoWorkerCard
+                            if (card != null) {
+                                Column(
+                                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(bottom = 8.dp)
+                                        .clip(RoundedCornerShape(18.dp))
+                                        .background(Color(0xFF15171A))
+                                        .border(1.dp, Color.White.copy(alpha = 0.28f), RoundedCornerShape(18.dp))
+                                        .padding(14.dp)
+                                ) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                        ) {
+                                            EzraOrbVectorIcon(tint = Color.White, pulseScale = 0.85f)
+                                            Text(
+                                                text = card.header,
+                                                color = Color.White.copy(alpha = 0.72f),
+                                                fontSize = 10.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                letterSpacing = 1.1.sp
+                                            )
+                                        }
+                                        Icon(
+                                            imageVector = Icons.Default.Close,
+                                            contentDescription = "Dismiss Co-Worker Card",
+                                            tint = Color.White.copy(alpha = 0.55f),
+                                            modifier = Modifier
+                                                .size(16.dp)
+                                                .clickable {
+                                                    ttsEngine?.stop()
+                                                    isEzraSpeaking = false
+                                                    ezraCoWorkerCard = null
+                                                    ezraPendingYesAction = null
+                                                    ezraStatusText = ""
+                                                }
+                                        )
+                                    }
+                                    Text(
+                                        text = card.message,
+                                        color = Color.White,
+                                        fontSize = 12.5.sp,
+                                        lineHeight = 17.sp
+                                    )
+                                    if (card.actions.isNotEmpty()) {
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .horizontalScroll(rememberScrollState()),
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                        ) {
+                                            card.actions.forEachIndexed { idx, chip ->
+                                                Box(
+                                                    contentAlignment = Alignment.Center,
+                                                    modifier = Modifier
+                                                        .clip(CircleShape)
+                                                        .background(if (idx == 0) Color.White else Color(0xFF25282E))
+                                                        .border(
+                                                            1.dp,
+                                                            if (idx == 0) Color.White else Color.White.copy(alpha = 0.25f),
+                                                            CircleShape
+                                                        )
+                                                        .clickable { executeEzraCoWorkerAction(chip.actionId) }
+                                                        .padding(horizontal = 12.dp, vertical = 7.dp)
+                                                ) {
+                                                    Text(
+                                                        text = chip.label,
+                                                        color = if (idx == 0) Color.Black else Color.White,
+                                                        fontSize = 11.sp,
+                                                        fontWeight = FontWeight.Bold
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
                         // Ezra Live Subtitle / Transcript Strip
                         AnimatedVisibility(
-                            visible = ezraEnabled && ezraStatusText.isNotBlank() && !showMusicPlayer,
+                            visible = ezraEnabled && ezraCoWorkerCard == null && ezraStatusText.isNotBlank() && !showMusicPlayer,
                             enter = fadeIn(tween(180)) + expandVertically(tween(180)),
                             exit = fadeOut(tween(140)) + shrinkVertically(tween(140))
                         ) {
@@ -1828,212 +2326,119 @@ fun LauncherScreen(
                             }
                         }
 
-                        // Thumb-Friendly Centered Command Pill: [ ◎ Ezra  |  🔍 Search ] — Hidden while Music Widget is open
+                        // Expanded Full-Width Search Bar OR Bottom-Center Half-Moon Rotary Wheel (Hidden while Music Widget is open)
                         AnimatedVisibility(
                             visible = !showMusicPlayer,
                             enter = fadeIn(tween(180)) + expandVertically(tween(200)),
                             exit = fadeOut(tween(140)) + shrinkVertically(tween(160))
                         ) {
                             if (isSearchExpanded) {
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(horizontal = 4.dp),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    OutlinedTextField(
-                                        value = quickAppSearchQuery,
-                                        onValueChange = { quickAppSearchQuery = it },
-                                        placeholder = {
-                                            Text(
-                                                text = "Search personal & work apps...",
-                                                color = Color.White.copy(alpha = 0.45f),
-                                                fontSize = 12.5.sp
-                                            )
-                                        },
-                                        leadingIcon = {
-                                            Icon(
-                                                imageVector = Icons.Default.Search,
-                                                contentDescription = "Search",
-                                                tint = Color.White.copy(alpha = 0.7f),
-                                                modifier = Modifier.size(17.dp)
-                                            )
-                                        },
-                                        trailingIcon = {
-                                            IconButton(
-                                                onClick = {
-                                                    quickAppSearchQuery = ""
-                                                    isSearchExpanded = false
-                                                },
-                                                modifier = Modifier.size(26.dp)
-                                            ) {
-                                                Icon(
-                                                    imageVector = Icons.Default.Close,
-                                                    contentDescription = "Close Search",
-                                                    tint = Color.White.copy(alpha = 0.75f),
-                                                    modifier = Modifier.size(16.dp)
-                                                )
-                                            }
-                                        },
-                                        singleLine = true,
-                                        shape = CircleShape,
-                                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-                                        keyboardActions = KeyboardActions(
-                                            onSearch = {
-                                                val topApp = quickFilteredApps.firstOrNull()
-                                                if (topApp != null) {
-                                                    launchAppInfo(context, topApp)
-                                                    quickAppSearchQuery = ""
-                                                    isSearchExpanded = false
-                                                    keyboardController?.hide()
-                                                }
-                                            }
-                                        ),
-                                        colors = OutlinedTextFieldDefaults.colors(
-                                            focusedTextColor = Color.White,
-                                            unfocusedTextColor = Color.White,
-                                            focusedContainerColor = Color(0xFF161616),
-                                            unfocusedContainerColor = Color(0xFF141414),
-                                            focusedBorderColor = Color.White.copy(alpha = 0.55f),
-                                            unfocusedBorderColor = Color.White.copy(alpha = 0.2f),
-                                            cursorColor = Color.White
-                                        ),
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .height(48.dp)
-                                            .focusRequester(searchFocusRequester)
-                                    )
-                                }
-                            } else {
-                                Box(
-                                    contentAlignment = Alignment.Center,
-                                    modifier = Modifier.fillMaxWidth()
-                                ) {
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        modifier = Modifier
-                                            .height(46.dp)
-                                            .clip(CircleShape)
-                                            .background(Color(0xFF181818))
-                                            .border(1.dp, Color.White.copy(alpha = 0.22f), CircleShape)
-                                            .padding(horizontal = 6.dp)
-                                    ) {
-                                        if (ezraEnabled) {
-                                            val ezraActive = isEzraListening || isEzraSpeaking
-                                            Row(
-                                                verticalAlignment = Alignment.CenterVertically,
-                                                horizontalArrangement = Arrangement.spacedBy(7.dp),
-                                                modifier = Modifier
-                                                    .clip(CircleShape)
-                                                    .background(if (ezraActive) Color.White else Color.Transparent)
-                                                    .combinedClickable(
-                                                        onClick = { triggerEzraMic() },
-                                                        onLongClick = { runEzraDailyBriefing() }
-                                                    )
-                                                    .padding(horizontal = 14.dp, vertical = 8.dp)
-                                            ) {
-                                                EzraOrbVectorIcon(
-                                                    tint = if (ezraActive) Color.Black else Color.White,
-                                                    pulseScale = if (isEzraListening) (1f + ezraRmsLevel * 0.35f) else if (isEzraSpeaking) pulseScale else 1f
-                                                )
-                                                Text(
-                                                    text = if (isEzraListening) "Listening" else "Ezra",
-                                                    color = if (ezraActive) Color.Black else Color.White,
-                                                    fontSize = 12.sp,
-                                                    fontWeight = FontWeight.SemiBold
-                                                )
-                                            }
-
-                                            Box(
-                                                modifier = Modifier
-                                                    .width(1.dp)
-                                                    .height(20.dp)
-                                                    .background(Color.White.copy(alpha = 0.18f))
-                                            )
-                                        }
-
-                                        Row(
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(7.dp),
-                                            modifier = Modifier
-                                                .clip(CircleShape)
-                                                .clickable { isSearchExpanded = true }
-                                                .padding(horizontal = 16.dp, vertical = 8.dp)
+                                OutlinedTextField(
+                                    value = quickAppSearchQuery,
+                                    onValueChange = { quickAppSearchQuery = it },
+                                    placeholder = {
+                                        Text(
+                                            text = "Search personal & work apps...",
+                                            color = Color.White.copy(alpha = 0.45f),
+                                            fontSize = 12.5.sp
+                                        )
+                                    },
+                                    leadingIcon = {
+                                        Icon(
+                                            imageVector = Icons.Default.Search,
+                                            contentDescription = "Search",
+                                            tint = Color.White.copy(alpha = 0.7f),
+                                            modifier = Modifier.size(17.dp)
+                                        )
+                                    },
+                                    trailingIcon = {
+                                        IconButton(
+                                            onClick = {
+                                                quickAppSearchQuery = ""
+                                                isSearchExpanded = false
+                                            },
+                                            modifier = Modifier.size(26.dp)
                                         ) {
                                             Icon(
-                                                imageVector = Icons.Default.Search,
-                                                contentDescription = "Search Apps",
-                                                tint = Color.White,
-                                                modifier = Modifier.size(17.dp)
-                                            )
-                                            Text(
-                                                text = "Search",
-                                                color = Color.White,
-                                                fontSize = 12.sp,
-                                                fontWeight = FontWeight.SemiBold
+                                                imageVector = Icons.Default.Close,
+                                                contentDescription = "Close Search",
+                                                tint = Color.White.copy(alpha = 0.75f),
+                                                modifier = Modifier.size(16.dp)
                                             )
                                         }
-                                    }
-                                }
-                            }
-                        }
-
-                        Spacer(modifier = Modifier.height(if (showMusicPlayer) 8.dp else 22.dp))
-
-                        // 4 Bottom Dock Icons (Dialer, Messages, World/Browser, Custom App)
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 14.dp),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            DockIconButton(icon = Icons.Default.Call, description = "Dialer") {
-                                openDialer(context)
-                            }
-
-                            DockIconButton(icon = Icons.Default.Email, description = "Messages") {
-                                openMessages(context)
-                            }
-
-                            IconButton(onClick = { openBrowser(context) }) {
-                                WorldGlobeVectorIcon(tint = Color.White)
-                            }
-
-                            Box(
-                                contentAlignment = Alignment.Center,
-                                modifier = Modifier
-                                    .size(34.dp)
-                                    .border(1.5.dp, Color.White, RoundedCornerShape(8.dp))
-                                    .combinedClickable(
-                                        onClick = {
-                                            if (customAppPkg != null) {
-                                                val matchedApp = installedApps.find {
-                                                    it.packageName == customAppPkg &&
-                                                            (customAppClass == null || it.className == customAppClass) &&
-                                                            (customAppSerial == -1L || it.userSerialNumber == customAppSerial)
-                                                }
-                                                if (matchedApp != null) {
-                                                    launchAppInfo(context, matchedApp)
-                                                } else {
-                                                    launchPackage(context, customAppPkg!!)
-                                                }
-                                            } else {
-                                                isSelectingCustomApp = true
-                                                showDrawer = true
+                                    },
+                                    singleLine = true,
+                                    shape = CircleShape,
+                                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                                    keyboardActions = KeyboardActions(
+                                        onSearch = {
+                                            val topApp = quickFilteredApps.firstOrNull()
+                                            if (topApp != null) {
+                                                launchAppWithEzraMemory(topApp)
+                                                quickAppSearchQuery = ""
+                                                isSearchExpanded = false
+                                                keyboardController?.hide()
                                             }
-                                        },
-                                        onLongClick = {
+                                        }
+                                    ),
+                                    colors = OutlinedTextFieldDefaults.colors(
+                                        focusedTextColor = Color.White,
+                                        unfocusedTextColor = Color.White,
+                                        focusedContainerColor = Color(0xFF161616),
+                                        unfocusedContainerColor = Color(0xFF141414),
+                                        focusedBorderColor = Color.White.copy(alpha = 0.55f),
+                                        unfocusedBorderColor = Color.White.copy(alpha = 0.2f),
+                                        cursorColor = Color.White
+                                    ),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(bottom = 12.dp)
+                                        .height(48.dp)
+                                        .focusRequester(searchFocusRequester)
+                                )
+                            } else {
+                                val customAppLabel = remember(installedApps, customAppPkg, customAppClass, customAppSerial) {
+                                    installedApps.find {
+                                        it.packageName == customAppPkg &&
+                                                (customAppClass == null || it.className == customAppClass) &&
+                                                (customAppSerial == -1L || it.userSerialNumber == customAppSerial)
+                                    }?.label ?: "Quick App"
+                                }
+                                HalfMoonRotaryWheel(
+                                    ezraEnabled = ezraEnabled,
+                                    isEzraListening = isEzraListening,
+                                    isEzraSpeaking = isEzraSpeaking,
+                                    ezraRmsLevel = ezraRmsLevel,
+                                    pulseScale = pulseScale,
+                                    hasCustomApp = customAppPkg != null,
+                                    customAppLabel = customAppLabel,
+                                    onEzraClick = { triggerEzraMic() },
+                                    onEzraLongClick = { runEzraDailyBriefing() },
+                                    onSearchClick = { isSearchExpanded = true },
+                                    onDialerClick = { openDialer(context) },
+                                    onMessagesClick = { openMessages(context) },
+                                    onBrowserClick = { openBrowser(context) },
+                                    onCustomAppClick = {
+                                        if (customAppPkg != null) {
+                                            val matchedApp = installedApps.find {
+                                                it.packageName == customAppPkg &&
+                                                        (customAppClass == null || it.className == customAppClass) &&
+                                                        (customAppSerial == -1L || it.userSerialNumber == customAppSerial)
+                                            }
+                                            if (matchedApp != null) {
+                                                launchAppWithEzraMemory(matchedApp)
+                                            } else {
+                                                launchPackage(context, customAppPkg!!)
+                                            }
+                                        } else {
                                             isSelectingCustomApp = true
                                             showDrawer = true
                                         }
-                                    )
-                            ) {
-                                Icon(
-                                    imageVector = if (customAppPkg == null) Icons.Default.Add else Icons.Default.Star,
-                                    contentDescription = "Custom Quick App",
-                                    tint = Color.White,
-                                    modifier = Modifier.size(18.dp)
+                                    },
+                                    onCustomAppLongClick = {
+                                        isSelectingCustomApp = true
+                                        showDrawer = true
+                                    }
                                 )
                             }
                         }
@@ -2210,7 +2615,7 @@ fun LauncherScreen(
                                         modifier = Modifier.clickable {
                                             userCategories = userCategories.filterIndexed { i, _ -> i != idx }
                                             saveUserCategories(prefs, userCategories)
-                                            autoSyncPublicBackup(context, prefs)
+                                            schedulePublicBackup(prefs)
                                             if (selectedCategoryIndex >= userCategories.size) {
                                                 selectedCategoryIndex = (userCategories.size - 1).coerceAtLeast(0)
                                             }
@@ -4703,8 +5108,8 @@ fun saveUserCategories(prefs: SharedPreferences, list: List<UserCategory>) {
         }
         arr.put(obj)
     }
-    prefs.edit().putString("user_categories_v2", arr.toString()).apply()
-    globalLauncherContext?.let { ctx -> Thread { autoSyncPublicBackup(ctx, prefs) }.start() }
+    prefs.edit().putString("user_categories_v2", arr.toString()).commit()
+    schedulePublicBackup(prefs)
 }
 
 fun checkAndLoadTodayWorkSeconds(prefs: SharedPreferences, todayKey: String): Long {
@@ -4807,8 +5212,8 @@ fun saveTodos(prefs: SharedPreferences, prefKey: String, list: List<TodoItem>) {
         }
         array.put(obj)
     }
-    prefs.edit().putString(prefKey, array.toString()).apply()
-    globalLauncherContext?.let { ctx -> Thread { autoSyncPublicBackup(ctx, prefs) }.start() }
+    prefs.edit().putString(prefKey, array.toString()).commit()
+    schedulePublicBackup(prefs)
 }
 
 fun loadTodos(prefs: SharedPreferences, prefKey: String): List<TodoItem> {
@@ -4817,20 +5222,25 @@ fun loadTodos(prefs: SharedPreferences, prefKey: String): List<TodoItem> {
     runCatching {
         val array = JSONArray(raw)
         for (i in 0 until array.length()) {
-            val obj = array.getJSONObject(i)
-            result.add(
-                TodoItem(
-                    id = obj.getString("id"),
-                    text = obj.getString("text"),
-                    category = obj.optString("category", "General"),
-                    plannedMinutes = obj.optInt("plannedMinutes", 30),
-                    blocker = obj.optString("blocker", "None"),
-                    createdAtMs = obj.optLong("createdAtMs", System.currentTimeMillis()),
-                    completedAtMs = obj.optLong("completedAtMs", 0L),
-                    isDailyRepeat = obj.optBoolean("isDailyRepeat", false),
-                    reminderTime = obj.optString("reminderTime", "")
-                )
-            )
+            runCatching {
+                val obj = array.getJSONObject(i)
+                val text = obj.optString("text", "").trim()
+                if (text.isNotEmpty()) {
+                    result.add(
+                        TodoItem(
+                            id = obj.optString("id", UUID.randomUUID().toString()),
+                            text = text,
+                            category = obj.optString("category", "General"),
+                            plannedMinutes = obj.optInt("plannedMinutes", 30),
+                            blocker = obj.optString("blocker", "None"),
+                            createdAtMs = obj.optLong("createdAtMs", System.currentTimeMillis()),
+                            completedAtMs = obj.optLong("completedAtMs", 0L),
+                            isDailyRepeat = obj.optBoolean("isDailyRepeat", false),
+                            reminderTime = obj.optString("reminderTime", "")
+                        )
+                    )
+                }
+            }
         }
     }
     return result
@@ -4850,8 +5260,8 @@ fun saveEvents(prefs: SharedPreferences, list: List<EventItem>, prefKey: String 
         }
         array.put(obj)
     }
-    prefs.edit().putString(prefKey, array.toString()).apply()
-    globalLauncherContext?.let { ctx -> Thread { autoSyncPublicBackup(ctx, prefs) }.start() }
+    prefs.edit().putString(prefKey, array.toString()).commit()
+    schedulePublicBackup(prefs)
 }
 
 fun loadEvents(prefs: SharedPreferences, prefKey: String = "saved_events_v2"): List<EventItem> {
@@ -4860,18 +5270,23 @@ fun loadEvents(prefs: SharedPreferences, prefKey: String = "saved_events_v2"): L
     runCatching {
         val array = JSONArray(raw)
         for (i in 0 until array.length()) {
-            val obj = array.getJSONObject(i)
-            result.add(
-                EventItem(
-                    id = obj.getString("id"),
-                    title = obj.getString("title"),
-                    startTime = obj.optString("startTime", "12:00"),
-                    endTime = obj.optString("endTime", ""),
-                    isCompleted = obj.optBoolean("isCompleted", false),
-                    completedAtMs = obj.optLong("completedAtMs", 0L),
-                    isDailyRepeat = obj.optBoolean("isDailyRepeat", false)
-                )
-            )
+            runCatching {
+                val obj = array.getJSONObject(i)
+                val title = obj.optString("title", "").trim()
+                if (title.isNotEmpty()) {
+                    result.add(
+                        EventItem(
+                            id = obj.optString("id", UUID.randomUUID().toString()),
+                            title = title,
+                            startTime = obj.optString("startTime", "12:00"),
+                            endTime = obj.optString("endTime", ""),
+                            isCompleted = obj.optBoolean("isCompleted", false),
+                            completedAtMs = obj.optLong("completedAtMs", 0L),
+                            isDailyRepeat = obj.optBoolean("isDailyRepeat", false)
+                        )
+                    )
+                }
+            }
         }
     }
     return result
@@ -4941,7 +5356,11 @@ fun ControlCenterAndBackupScreen(
     enableSwipeQr: Boolean,
     ezraEnabled: Boolean,
     ezraQuietHours: Boolean,
+    ezraProactiveMode: Boolean,
+    ezraTwoWayFollowUp: Boolean,
     ezraApiKey: String,
+    onToggleEzraProactive: (Boolean) -> Unit,
+    onToggleEzraFollowUp: (Boolean) -> Unit,
     onSaveEzraApiKey: (String) -> Unit,
     onToggleEzraEnabled: (Boolean) -> Unit,
     onToggleEzraQuietHours: (Boolean) -> Unit,
@@ -5150,6 +5569,18 @@ fun ControlCenterAndBackupScreen(
                         subtitle = "Mute Ezra's voice at night and show text-only strip",
                         checked = ezraQuietHours,
                         onCheckedChange = onToggleEzraQuietHours
+                    )
+                    ControlHubSwitchRow(
+                        title = "Ezra Proactive Co-Worker",
+                        subtitle = "Distraction catch, stale-task splits & 6:30 PM shift handover",
+                        checked = ezraProactiveMode,
+                        onCheckedChange = onToggleEzraProactive
+                    )
+                    ControlHubSwitchRow(
+                        title = "Ezra Two-Way Voice Follow-Up",
+                        subtitle = "Auto-listen for Yes/No answers after Ezra asks a question",
+                        checked = ezraTwoWayFollowUp,
+                        onCheckedChange = onToggleEzraFollowUp
                     )
                     var apiKeyInput by remember(ezraApiKey) { mutableStateOf(ezraApiKey) }
                     Spacer(modifier = Modifier.height(6.dp))
@@ -5379,6 +5810,9 @@ fun buildFullBackupJson(prefs: SharedPreferences): String {
     root.put("cfg_work_hours_priority", prefs.getBoolean("cfg_work_hours_priority", true))
     root.put("cfg_ezra_enabled", prefs.getBoolean("cfg_ezra_enabled", true))
     root.put("cfg_ezra_quiet_hours", prefs.getBoolean("cfg_ezra_quiet_hours", true))
+    root.put("cfg_ezra_proactive", prefs.getBoolean("cfg_ezra_proactive", true))
+    root.put("cfg_ezra_followup", prefs.getBoolean("cfg_ezra_followup", true))
+    root.put("cat_app_map_v1", prefs.getString("cat_app_map_v1", "{}"))
     root.put("cfg_focus_mins", prefs.getInt("cfg_focus_mins", 20))
     root.put("news_lang_tamil", prefs.getBoolean("news_lang_tamil", false))
 
@@ -5410,6 +5844,9 @@ fun applyFullBackupJson(prefs: SharedPreferences, jsonStr: String): Boolean {
         if (root.has("cfg_work_hours_priority")) editor.putBoolean("cfg_work_hours_priority", root.getBoolean("cfg_work_hours_priority"))
         if (root.has("cfg_ezra_enabled")) editor.putBoolean("cfg_ezra_enabled", root.getBoolean("cfg_ezra_enabled"))
         if (root.has("cfg_ezra_quiet_hours")) editor.putBoolean("cfg_ezra_quiet_hours", root.getBoolean("cfg_ezra_quiet_hours"))
+        if (root.has("cfg_ezra_proactive")) editor.putBoolean("cfg_ezra_proactive", root.getBoolean("cfg_ezra_proactive"))
+        if (root.has("cfg_ezra_followup")) editor.putBoolean("cfg_ezra_followup", root.getBoolean("cfg_ezra_followup"))
+        if (root.has("cat_app_map_v1")) editor.putString("cat_app_map_v1", root.getString("cat_app_map_v1"))
         if (root.has("cfg_focus_mins")) editor.putInt("cfg_focus_mins", root.getInt("cfg_focus_mins"))
         if (root.has("news_lang_tamil")) editor.putBoolean("news_lang_tamil", root.getBoolean("news_lang_tamil"))
         if (root.has("hub_trigger_focus_id")) editor.putString("hub_trigger_focus_id", root.getString("hub_trigger_focus_id"))
@@ -5673,5 +6110,430 @@ suspend fun askEzraGemini(apiKey: String, userMessage: String, contextSummary: S
                 ?.trim()
             if (!text.isNullOrBlank()) text else null
         } else null
+    }.getOrNull()
+}
+
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+fun HalfMoonRotaryWheel(
+    ezraEnabled: Boolean,
+    isEzraListening: Boolean,
+    isEzraSpeaking: Boolean,
+    ezraRmsLevel: Float,
+    pulseScale: Float,
+    hasCustomApp: Boolean,
+    customAppLabel: String,
+    onEzraClick: () -> Unit,
+    onEzraLongClick: () -> Unit,
+    onSearchClick: () -> Unit,
+    onDialerClick: () -> Unit,
+    onMessagesClick: () -> Unit,
+    onBrowserClick: () -> Unit,
+    onCustomAppClick: () -> Unit,
+    onCustomAppLongClick: () -> Unit
+) {
+    val haptic = LocalHapticFeedback.current
+    val scope = rememberCoroutineScope()
+
+    // 6 Slots around 360° (60° per wedge) -> 3 wedge sectors visible in the top half-moon dome
+    val slotIds = remember(ezraEnabled) {
+        if (ezraEnabled) {
+            listOf("EZRA", "SEARCH", "MESSAGES", "BROWSER", "CUSTOM", "DIALER")
+        } else {
+            listOf("SEARCH", "MESSAGES", "BROWSER", "CUSTOM", "DIALER", "SEARCH")
+        }
+    }
+    val slotCount = slotIds.size
+    val stepDeg = 360f / slotCount
+
+    val rotationDeg = remember { Animatable(0f) }
+    var lastSnappedIndex by remember { mutableIntStateOf(0) }
+
+    fun normalizedIndex(deg: Float): Int {
+        val raw = ((-deg) / stepDeg).roundToInt()
+        return ((raw % slotCount) + slotCount) % slotCount
+    }
+
+    fun slotShortLabel(slotId: String): String = when (slotId) {
+        "EZRA" -> if (isEzraListening) "LISTEN" else "EZRA"
+        "SEARCH" -> "SEARCH"
+        "DIALER" -> "PHONE"
+        "MESSAGES" -> "MAIL"
+        "BROWSER" -> "WEB"
+        "CUSTOM" -> customAppLabel.uppercase(Locale.ENGLISH).take(7)
+        else -> ""
+    }
+
+    val activeIndex = normalizedIndex(rotationDeg.value)
+    // Next two hidden slots on the bottom half (previewed subtly inside the bottom recessed hub)
+    val hiddenLeftIdx = (activeIndex + 2) % slotCount
+    val hiddenRightIdx = (activeIndex + 3) % slotCount
+
+    Box(
+        contentAlignment = Alignment.BottomCenter,
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(166.dp)
+            .clipToBounds()
+            .pointerInput(slotCount) {
+                detectHorizontalDragGestures(
+                    onDragEnd = {
+                        val targetStep = (rotationDeg.value / stepDeg).roundToInt() * stepDeg
+                        scope.launch {
+                            rotationDeg.animateTo(
+                                targetValue = targetStep,
+                                animationSpec = spring(
+                                    dampingRatio = Spring.DampingRatioMediumBouncy,
+                                    stiffness = Spring.StiffnessLow
+                                )
+                            )
+                        }
+                    },
+                    onDragCancel = {
+                        val targetStep = (rotationDeg.value / stepDeg).roundToInt() * stepDeg
+                        scope.launch {
+                            rotationDeg.animateTo(
+                                targetStep,
+                                spring(Spring.DampingRatioMediumBouncy, Spring.StiffnessLow)
+                            )
+                        }
+                    },
+                    onHorizontalDrag = { _, dragAmount ->
+                        val newDeg = rotationDeg.value + (dragAmount * 0.36f)
+                        scope.launch {
+                            rotationDeg.snapTo(newDeg)
+                        }
+                        val idx = normalizedIndex(newDeg)
+                        if (idx != lastSnappedIndex) {
+                            lastSnappedIndex = idx
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        }
+                    }
+                )
+            }
+    ) {
+        val outerRadiusDp = 162.dp
+        val innerHubRadiusDp = 50.dp
+        val itemRingRadiusDp = 108.dp
+        val pivotYOffsetDp = 6.dp
+
+        // 1. Segmented Half-Moon Wedge Dome + Rotating Radial Dividers + Active Center Glow
+        Canvas(
+            modifier = Modifier
+                .fillMaxSize()
+        ) {
+            val outerR = outerRadiusDp.toPx()
+            val innerR = innerHubRadiusDp.toPx()
+            val cx = size.width / 2f
+            val cy = size.height + pivotYOffsetDp.toPx()
+            val centerPt = Offset(cx, cy)
+
+            // Outer dark charcoal half-moon dome fill
+            drawCircle(
+                brush = Brush.radialGradient(
+                    colors = listOf(Color(0xFF1E2024), Color(0xFF111316)),
+                    center = centerPt,
+                    radius = outerR
+                ),
+                radius = outerR,
+                center = centerPt
+            )
+
+            // Subtle spotlight highlight on the active top-center 60° wedge (-120° to -60°)
+            drawArc(
+                brush = Brush.radialGradient(
+                    colors = listOf(
+                        Color.White.copy(alpha = 0.14f),
+                        Color.White.copy(alpha = 0.03f)
+                    ),
+                    center = Offset(cx, cy - outerR * 0.65f),
+                    radius = outerR * 0.65f
+                ),
+                startAngle = -120f,
+                sweepAngle = 60f,
+                useCenter = true,
+                topLeft = Offset(cx - outerR, cy - outerR),
+                size = Size(outerR * 2f, outerR * 2f)
+            )
+
+            // Rotating radial wedge divider lines (6 dividers, 60° apart, offset by 30° from icons)
+            for (i in 0 until slotCount) {
+                val dividerAngleDeg = -90.0 + (i * stepDeg) + (stepDeg / 2.0) + rotationDeg.value
+                val rad = dividerAngleDeg * PI / 180.0
+                val startX = cx + (cos(rad) * innerR).toFloat()
+                val startY = cy + (sin(rad) * innerR).toFloat()
+                val endX = cx + (cos(rad) * outerR).toFloat()
+                val endY = cy + (sin(rad) * outerR).toFloat()
+                drawLine(
+                    color = Color.White.copy(alpha = 0.16f),
+                    start = Offset(startX, startY),
+                    end = Offset(endX, endY),
+                    strokeWidth = 1.dp.toPx()
+                )
+            }
+
+            // Crisp outer rim arc
+            drawCircle(
+                color = Color.White.copy(alpha = 0.24f),
+                radius = outerR,
+                center = centerPt,
+                style = Stroke(width = 1.2.dp.toPx())
+            )
+
+            // Inner recessed bottom dome (holds subtle preview icons of hidden apps)
+            drawCircle(
+                color = Color(0xFF0A0B0D),
+                radius = innerR,
+                center = centerPt
+            )
+            drawCircle(
+                color = Color.White.copy(alpha = 0.18f),
+                radius = innerR,
+                center = centerPt,
+                style = Stroke(width = 1.dp.toPx())
+            )
+        }
+
+        // 2. Rotating Wedge Icons & Labels (3 Visible in Top Half-Moon, Remaining 3 Rise Smoothly from Below)
+        slotIds.forEachIndexed { idx, slotId ->
+            val rawAngle = (idx * stepDeg) + rotationDeg.value
+            val normAngle = ((rawAngle % 360f) + 540f) % 360f - 180f // 0° = top-center
+            val distFromCenter = abs(normAngle)
+
+            if (distFromCenter <= 105f) {
+                val rad = normAngle * PI / 180.0
+                val xOffsetDp = (sin(rad) * itemRingRadiusDp.value).dp
+                // Position measured upward from bottom pivot
+                val yFromBottomDp = (cos(rad) * itemRingRadiusDp.value).dp - pivotYOffsetDp
+
+                val isCenter = distFromCenter < 24f
+                val alpha = when {
+                    distFromCenter <= 64f -> 1f
+                    else -> ((105f - distFromCenter) / 41f).coerceIn(0f, 1f)
+                }
+                val itemScale = when {
+                    distFromCenter <= 25f -> 1.08f - (distFromCenter / 25f) * 0.08f
+                    distFromCenter <= 65f -> 1.0f - ((distFromCenter - 25f) / 40f) * 0.12f
+                    else -> 0.88f - ((distFromCenter - 65f) / 40f) * 0.18f
+                }.coerceIn(0.68f, 1.12f)
+
+                val isEzraSlot = slotId == "EZRA"
+                val isEzraActive = isEzraSlot && (isEzraListening || isEzraSpeaking)
+
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .offset(x = xOffsetDp, y = -(yFromBottomDp - 28.dp))
+                        .scale(itemScale)
+                        .alpha(alpha)
+                        .combinedClickable(
+                            onClick = {
+                                if (isCenter) {
+                                    when (slotId) {
+                                        "EZRA" -> onEzraClick()
+                                        "SEARCH" -> onSearchClick()
+                                        "DIALER" -> onDialerClick()
+                                        "MESSAGES" -> onMessagesClick()
+                                        "BROWSER" -> onBrowserClick()
+                                        "CUSTOM" -> onCustomAppClick()
+                                    }
+                                } else {
+                                    val delta = -normAngle
+                                    scope.launch {
+                                        rotationDeg.animateTo(
+                                            targetValue = rotationDeg.value + delta,
+                                            animationSpec = spring(
+                                                dampingRatio = Spring.DampingRatioMediumBouncy,
+                                                stiffness = Spring.StiffnessLow
+                                            )
+                                        )
+                                    }
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                }
+                            },
+                            onLongClick = {
+                                if (isCenter) {
+                                    when (slotId) {
+                                        "EZRA" -> onEzraLongClick()
+                                        "CUSTOM" -> onCustomAppLongClick()
+                                    }
+                                }
+                            }
+                        )
+                ) {
+                    // Circular Icon Container with Glow Ring for Active Center Slot
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .size(if (isCenter) 52.dp else 44.dp)
+                            .clip(CircleShape)
+                            .background(
+                                when {
+                                    isEzraActive -> Color.White
+                                    isCenter -> Color(0xFF23262C)
+                                    else -> Color(0xFF1A1C21)
+                                }
+                            )
+                            .border(
+                                width = if (isCenter) 1.6.dp else 1.dp,
+                                color = if (isCenter) Color.White.copy(alpha = 0.85f) else Color.White.copy(alpha = 0.22f),
+                                shape = CircleShape
+                            )
+                    ) {
+                        val iconTint = if (isEzraActive) Color.Black else Color.White
+                        when (slotId) {
+                            "EZRA" -> EzraOrbVectorIcon(
+                                tint = iconTint,
+                                pulseScale = if (isEzraListening) (1f + ezraRmsLevel * 0.35f) else if (isEzraSpeaking) pulseScale else 1f
+                            )
+                            "SEARCH" -> Icon(
+                                imageVector = Icons.Default.Search,
+                                contentDescription = "Search",
+                                tint = iconTint,
+                                modifier = Modifier.size(21.dp)
+                            )
+                            "DIALER" -> Icon(
+                                imageVector = Icons.Default.Call,
+                                contentDescription = "Dialer",
+                                tint = iconTint,
+                                modifier = Modifier.size(20.dp)
+                            )
+                            "MESSAGES" -> Icon(
+                                imageVector = Icons.Default.Email,
+                                contentDescription = "Messages",
+                                tint = iconTint,
+                                modifier = Modifier.size(20.dp)
+                            )
+                            "BROWSER" -> WorldGlobeVectorIcon(tint = iconTint)
+                            "CUSTOM" -> Icon(
+                                imageVector = if (hasCustomApp) Icons.Default.Star else Icons.Default.Add,
+                                contentDescription = "Custom App",
+                                tint = iconTint,
+                                modifier = Modifier.size(21.dp)
+                            )
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(4.dp))
+
+                    Text(
+                        text = slotShortLabel(slotId),
+                        color = if (isCenter) Color.White else Color.White.copy(alpha = 0.65f),
+                        fontSize = if (isCenter) 10.sp else 9.sp,
+                        fontWeight = if (isCenter) FontWeight.Bold else FontWeight.Medium,
+                        letterSpacing = 0.9.sp,
+                        maxLines = 1
+                    )
+                }
+            }
+        }
+
+        // 3. Subtle Bottom Recessed Hub Preview (Shows 2 hidden apps tucked below; tap to spin them up)
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .padding(bottom = 8.dp)
+        ) {
+            listOf(hiddenLeftIdx, hiddenRightIdx).forEach { hiddenIdx ->
+                val hiddenId = slotIds[hiddenIdx]
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .size(24.dp)
+                        .clip(CircleShape)
+                        .clickable {
+                            val rawAngle = (hiddenIdx * stepDeg) + rotationDeg.value
+                            val normAngle = ((rawAngle % 360f) + 540f) % 360f - 180f
+                            scope.launch {
+                                rotationDeg.animateTo(
+                                    targetValue = rotationDeg.value - normAngle,
+                                    animationSpec = spring(
+                                        dampingRatio = Spring.DampingRatioMediumBouncy,
+                                        stiffness = Spring.StiffnessLow
+                                    )
+                                )
+                            }
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        }
+                ) {
+                    val dimTint = Color.White.copy(alpha = 0.35f)
+                    when (hiddenId) {
+                        "EZRA" -> EzraOrbVectorIcon(tint = dimTint, pulseScale = 0.72f)
+                        "SEARCH" -> Icon(Icons.Default.Search, contentDescription = null, tint = dimTint, modifier = Modifier.size(14.dp))
+                        "DIALER" -> Icon(Icons.Default.Call, contentDescription = null, tint = dimTint, modifier = Modifier.size(14.dp))
+                        "MESSAGES" -> Icon(Icons.Default.Email, contentDescription = null, tint = dimTint, modifier = Modifier.size(14.dp))
+                        "BROWSER" -> Icon(Icons.Default.Star, contentDescription = null, tint = dimTint, modifier = Modifier.size(14.dp))
+                        else -> Icon(Icons.Default.Star, contentDescription = null, tint = dimTint, modifier = Modifier.size(14.dp))
+                    }
+                }
+            }
+        }
+    }
+}
+
+
+// --- EZRA OFFLINE CO-WORKER INTELLIGENCE HELPERS ---
+fun formatMinutesTo24h(totalMinutes: Int): String {
+    val clamped = ((totalMinutes % 1440) + 1440) % 1440
+    val h = clamped / 60
+    val m = clamped % 60
+    return String.format(Locale.ENGLISH, "%02d:%02d", h, m)
+}
+
+fun normalizeSpokenTimeTo24h(raw: String): String {
+    val clean = raw.trim().lowercase(Locale.ENGLISH)
+    val isPm = clean.contains("pm")
+    val isAm = clean.contains("am")
+    val digits = clean.replace("am", "").replace("pm", "").trim()
+    val parts = digits.split(":")
+    var h = parts.getOrNull(0)?.toIntOrNull() ?: return ""
+    val m = parts.getOrNull(1)?.toIntOrNull() ?: 0
+    if (isPm && h in 1..11) h += 12
+    else if (isAm && h == 12) h = 0
+    else if (!isAm && !isPm && h in 1..7) h += 12 // Afternoon default for "by 4" -> 16:00
+    return String.format(Locale.ENGLISH, "%02d:%02d", h.coerceIn(0, 23), m.coerceIn(0, 59))
+}
+
+fun findNextFreeTimeGap(events: List<EventItem>, nowMins: Int): Pair<Int, Int> {
+    val sorted = events.sortedBy { parseTimeToMinutes(it.startTime) }
+    var cursor = ((nowMins + 9) / 10) * 10 // Round up to next 10m boundary
+    for (ev in sorted) {
+        val s = parseTimeToMinutes(ev.startTime)
+        val e = if (ev.endTime.isNotBlank()) parseTimeToMinutes(ev.endTime) else s + 30
+        if (s - cursor >= 20) {
+            return cursor to (s - cursor)
+        }
+        if (e > cursor) cursor = e
+    }
+    return cursor to 60
+}
+
+fun detectPeakAndSlumpHours(completedTodos: List<TodoItem>): Pair<Int, Int> {
+    val buckets = completedTodos
+        .filter { it.completedAtMs > 0L }
+        .groupingBy { Instant.ofEpochMilli(it.completedAtMs).atZone(ZoneId.systemDefault()).hour }
+        .eachCount()
+    val peak = buckets.maxByOrNull { it.value }?.key ?: 10
+    val slump = buckets.minByOrNull { it.value }?.key ?: 14
+    return peak to slump
+}
+
+fun saveCategoryAppPairing(prefs: SharedPreferences, category: String, app: AppInfo) {
+    runCatching {
+        val map = JSONObject(prefs.getString("cat_app_map_v1", "{}") ?: "{}")
+        map.put(category.lowercase(Locale.ENGLISH), app.uniqueKey)
+        prefs.edit().putString("cat_app_map_v1", map.toString()).apply()
+    }
+}
+
+fun loadCategoryAppPairing(prefs: SharedPreferences, category: String): String? {
+    return runCatching {
+        val map = JSONObject(prefs.getString("cat_app_map_v1", "{}") ?: "{}")
+        val key = map.optString(category.lowercase(Locale.ENGLISH), "")
+        if (key.isNotBlank()) key else null
     }.getOrNull()
 }
