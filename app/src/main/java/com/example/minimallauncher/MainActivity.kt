@@ -838,7 +838,7 @@ fun LauncherScreen(
         if (isWorkTimerRunning && activeJobItem != null) {
             saveCategoryAppPairing(prefs, activeJobItem.category, app)
         }
-        launchAppWithEzraMemory(app)
+        launchAppInfo(context, app)
     }
 
     val speakAsEzraWithFollowUp: (String, String?) -> Unit = { message, followUpYesActionId ->
@@ -5003,7 +5003,9 @@ fun launchAppInfo(context: Context, app: AppInfo) {
         }.getOrDefault(false)
         if (launched) return
     }
-    launchPackage(context, app.packageName)
+    if (!app.isWorkProfile) {
+        launchPackage(context, app.packageName)
+    }
 }
 
 suspend fun fetch3SentenceNewsSummaries(isTamil: Boolean): List<String> = withContext(Dispatchers.IO) {
