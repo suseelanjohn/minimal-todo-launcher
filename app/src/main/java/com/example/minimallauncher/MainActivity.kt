@@ -782,7 +782,6 @@ fun LauncherScreen(
             }
             showNewItemModal -> showNewItemModal = false
             showEzraCommandScreen -> {
-                runCatching { speechRecognizer?.stopListening() }
                 ttsEngine?.stop()
                 isEzraListening = false
                 isEzraSpeaking = false
