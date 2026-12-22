@@ -693,7 +693,7 @@ fun LauncherScreen(
                             val topT = latestTodos.first()
                             ezraCoWorkerCard = EzraCoWorkerCardData(
                                 header = "EZRA · MOMENTUM CHECK",
-                                message = "Quick check—scrolling or working? Lock in 20m on "${topT.text}"?",
+                                message = "Quick check—scrolling or working? Lock in 20m on \"${topT.text}\"?",
                                 actions = listOf(
                                     EzraActionChip("▶ Lock In 20m", "LOCK_TOP"),
                                     EzraActionChip("⏱ Start Timer", "START_TIMER")
@@ -1073,7 +1073,7 @@ fun LauncherScreen(
             }
             overdueEvent != null -> {
                 header = "EZRA · TIMELINE RECOVERY"
-                msg = "Running behind "${overdueEvent.title}". Want me to push your remaining timeline forward by 30 minutes?"
+                msg = "Running behind \"${overdueEvent.title}\". Want me to push your remaining timeline forward by 30 minutes?"
                 chips.add(EzraActionChip("⏱ Push Day +30m", "PUSH_DAY"))
                 if (recommendedTask != null) chips.add(EzraActionChip("▶ Lock In 20m", "LOCK_TOP"))
                 yesAction = "PUSH_DAY"
@@ -1165,9 +1165,9 @@ fun LauncherScreen(
                         ezraPendingSlotTaskTitle = title
                         ezraPendingSlotTime = parsedTime
                         val reply = if (parsedTime.isNotBlank()) {
-                            "Got it—added "$title" with a $parsedTime reminder. Want me to block 30 minutes on your timeline?"
+                            "Got it—added \"$title\" with a $parsedTime reminder. Want me to block 30 minutes on your timeline?"
                         } else {
-                            "Added "$title" to your list. Want me to slot 30 minutes for it on your timeline?"
+                            "Added \"$title\" to your list. Want me to slot 30 minutes for it on your timeline?"
                         }
                         ezraCoWorkerCard = EzraCoWorkerCardData(
                             header = "EZRA · VOICE TRIAGE",
