@@ -779,7 +779,7 @@ fun LauncherScreen(
             val lower = spoken.lowercase(Locale.ENGLISH)
             when {
                 lower.startsWith("add daily task") || lower.startsWith("daily task") -> {
-                    val rawTitle = spoken.replace(Regex("^(add )?daily task\s*", RegexOption.IGNORE_CASE), "").trim()
+                    val rawTitle = spoken.replace(Regex("""^(add )?daily task\s*""", RegexOption.IGNORE_CASE), "").trim()
                     if (rawTitle.isNotBlank()) {
                         val cat = userCategories.firstOrNull()?.name ?: "General"
                         val newItem = TodoItem(text = rawTitle, category = cat, plannedMinutes = 30, isDailyRepeat = true)
@@ -794,9 +794,9 @@ fun LauncherScreen(
                     }
                 }
                 lower.startsWith("add task") || lower.startsWith("new task") || lower.startsWith("create task") -> {
-                    var body = spoken.replace(Regex("^(add|new|create)\s+task\s*", RegexOption.IGNORE_CASE), "").trim()
+                    var body = spoken.replace(Regex("""^(add|new|create)\s+task\s*""", RegexOption.IGNORE_CASE), "").trim()
                     var mins = 30
-                    val minMatch = Regex("(\d+)\s*(min|minute|minutes)").find(body.lowercase(Locale.ENGLISH))
+                    val minMatch = Regex("""(\d+)\s*(min|minute|minutes)""").find(body.lowercase(Locale.ENGLISH))
                     if (minMatch != null) {
                         mins = minMatch.groupValues[1].toIntOrNull()?.coerceIn(10, 180) ?: 30
                         body = body.replace(minMatch.value, "", ignoreCase = true).trim()
@@ -820,12 +820,12 @@ fun LauncherScreen(
                     }
                 }
                 lower.startsWith("remind me") -> {
-                    val timeMatch = Regex("(\d{1,2}:\d{2})").find(spoken)
+                    val timeMatch = Regex("""(\d{1,2}:\d{2})""").find(spoken)
                     val remTime = timeMatch?.groupValues?.get(1) ?: "ALWAYS"
                     val title = spoken
-                        .replace(Regex("^remind me( to| at)?\s*", RegexOption.IGNORE_CASE), "")
-                        .replace(Regex("at\s+\d{1,2}:\d{2}", RegexOption.IGNORE_CASE), "")
-                        .replace(Regex("^to\s+", RegexOption.IGNORE_CASE), "")
+                        .replace(Regex("""^remind me( to| at)?\s*""", RegexOption.IGNORE_CASE), "")
+                        .replace(Regex("""at\s+\d{1,2}:\d{2}""", RegexOption.IGNORE_CASE), "")
+                        .replace(Regex("""^to\s+""", RegexOption.IGNORE_CASE), "")
                         .trim()
                     if (title.isNotBlank()) {
                         val cat = userCategories.firstOrNull()?.name ?: "General"
@@ -836,11 +836,11 @@ fun LauncherScreen(
                     }
                 }
                 lower.startsWith("schedule") || lower.startsWith("add event") -> {
-                    val timeMatch = Regex("(\d{1,2}:\d{2})").find(spoken)
+                    val timeMatch = Regex("""(\d{1,2}:\d{2})""").find(spoken)
                     val startTime = timeMatch?.groupValues?.get(1) ?: "14:00"
                     val title = spoken
-                        .replace(Regex("^(schedule|add event)\s*", RegexOption.IGNORE_CASE), "")
-                        .replace(Regex("at\s+\d{1,2}:\d{2}", RegexOption.IGNORE_CASE), "")
+                        .replace(Regex("""^(schedule|add event)\s*""", RegexOption.IGNORE_CASE), "")
+                        .replace(Regex("""at\s+\d{1,2}:\d{2}""", RegexOption.IGNORE_CASE), "")
                         .trim()
                     if (title.isNotBlank()) {
                         val ev = EventItem(title = title, startTime = startTime)
@@ -851,7 +851,7 @@ fun LauncherScreen(
                     }
                 }
                 lower.startsWith("complete ") || lower.startsWith("finish ") || lower.startsWith("done with ") -> {
-                    val query = spoken.replace(Regex("^(complete|finish|done with)\s+", RegexOption.IGNORE_CASE), "").trim()
+                    val query = spoken.replace(Regex("""^(complete|finish|done with)\s+""", RegexOption.IGNORE_CASE), "").trim()
                     val match = todos.find { it.text.contains(query, ignoreCase = true) }
                     if (match != null) {
                         completeAndArchiveTask(match)
