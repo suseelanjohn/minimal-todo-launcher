@@ -1156,9 +1156,9 @@ fun LauncherScreen(
                         ezraPendingSlotTaskTitle = title
                         ezraPendingSlotTime = parsedTime
                         val reply = if (parsedTime.isNotBlank()) {
-                            "Got it—added "$title" with a $parsedTime reminder. Want me to block 30 minutes on your timeline?"
+                            "Got it—added \"$title\" with a $parsedTime reminder. Want me to block 30 minutes on your timeline?"
                         } else {
-                            "Added "$title" to your list. Want me to slot 30 minutes for it on your timeline?"
+                            "Added \"$title\" to your list. Want me to slot 30 minutes for it on your timeline?"
                         }
                         ezraCoWorkerCard = EzraCoWorkerCardData(
                             header = "EZRA · VOICE TRIAGE",
