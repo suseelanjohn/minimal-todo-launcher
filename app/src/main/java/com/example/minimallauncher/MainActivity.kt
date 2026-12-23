@@ -693,7 +693,7 @@ fun LauncherScreen(
                             val topT = latestTodos.first()
                             ezraCoWorkerCard = EzraCoWorkerCardData(
                                 header = "EZRA · MOMENTUM CHECK",
-                                message = "Quick check—scrolling or working? Lock in 20m on "${topT.text}"?",
+                                message = "Quick check—scrolling or working? Lock in 20m on \"${topT.text}\"?",
                                 actions = listOf(
                                     EzraActionChip("▶ Lock In 20m", "LOCK_TOP"),
                                     EzraActionChip("⏱ Start Timer", "START_TIMER")
@@ -782,7 +782,6 @@ fun LauncherScreen(
             }
             showNewItemModal -> showNewItemModal = false
             showEzraCommandScreen -> {
-                runCatching { speechRecognizer?.stopListening() }
                 ttsEngine?.stop()
                 isEzraListening = false
                 isEzraSpeaking = false
@@ -1065,7 +1064,7 @@ fun LauncherScreen(
             staleTask != null -> {
                 val daysOld = ((nowMs - staleTask.createdAtMs) / (1000L * 60 * 60 * 24)).toInt()
                 header = "EZRA · STALE TASK INTERVENTION"
-                msg = ""${staleTask.text}" has sat for ${daysOld}d. Split it into a quick 20-minute first step right now?"
+                msg = "\"${staleTask.text}\" has sat for ${daysOld}d. Split it into a quick 20-minute first step right now?"
                 chips.add(EzraActionChip("✂ Split 20m Step", "SPLIT_STALE"))
                 chips.add(EzraActionChip("▶ Lock In 20m", "LOCK_TOP"))
                 if (events.isNotEmpty()) chips.add(EzraActionChip("⏱ Push Day +30m", "PUSH_DAY"))
@@ -1073,7 +1072,7 @@ fun LauncherScreen(
             }
             overdueEvent != null -> {
                 header = "EZRA · TIMELINE RECOVERY"
-                msg = "Running behind "${overdueEvent.title}". Want me to push your remaining timeline forward by 30 minutes?"
+                msg = "Running behind \"${overdueEvent.title}\". Want me to push your remaining timeline forward by 30 minutes?"
                 chips.add(EzraActionChip("⏱ Push Day +30m", "PUSH_DAY"))
                 if (recommendedTask != null) chips.add(EzraActionChip("▶ Lock In 20m", "LOCK_TOP"))
                 yesAction = "PUSH_DAY"
@@ -1086,9 +1085,9 @@ fun LauncherScreen(
                 }
                 val gapStr = formatMinutesTo24h(nextGap.first)
                 msg = when (energyMode) {
-                    "PEAK" -> "Peak focus window! Jump on high-impact "${recommendedTask.text}" (${recommendedTask.plannedMinutes}m)?"
-                    "SLUMP" -> "Afternoon dip—keep momentum with a quick win: "${recommendedTask.text}" (${recommendedTask.plannedMinutes}m)?"
-                    else -> "Next open slot is $gapStr (${nextGap.second}m). Knock out "${recommendedTask.text}" now?"
+                    "PEAK" -> "Peak focus window! Jump on high-impact \"${recommendedTask.text}\" (${recommendedTask.plannedMinutes}m)?"
+                    "SLUMP" -> "Afternoon dip—keep momentum with a quick win: \"${recommendedTask.text}\" (${recommendedTask.plannedMinutes}m)?"
+                    else -> "Next open slot is $gapStr (${nextGap.second}m). Knock out \"${recommendedTask.text}\" now?"
                 }
                 chips.add(EzraActionChip("▶ Lock In 20m", "LOCK_TOP"))
                 chips.add(EzraActionChip("📅 Slot at $gapStr", "SLOT_GAP"))
@@ -1144,11 +1143,11 @@ fun LauncherScreen(
                 }
                 lower.startsWith("i need to ") || lower.startsWith("i have to ") || lower.startsWith("need to ") -> {
                     // Zero-Touch Natural Voice Triage: "I need to finish the draft by 4:00"
-                    val timeMatch = Regex("(?:by|at)\s+(\d{1,2}(?::\d{2})?\s*(?:am|pm)?)", RegexOption.IGNORE_CASE).find(spoken)
+                    val timeMatch = Regex("""(?:by|at)\s+(\d{1,2}(?::\d{2})?\s*(?:am|pm)?)""", RegexOption.IGNORE_CASE).find(spoken)
                     val parsedTime = timeMatch?.groupValues?.get(1)?.let { normalizeSpokenTimeTo24h(it) } ?: ""
                     val title = spoken
-                        .replace(Regex("^(i\s+)?(need|have)\s+to\s+", RegexOption.IGNORE_CASE), "")
-                        .replace(Regex("(?:by|at)\s+\d{1,2}(?::\d{2})?\s*(?:am|pm)?", RegexOption.IGNORE_CASE), "")
+                        .replace(Regex("""^(i\s+)?(need|have)\s+to\s+""", RegexOption.IGNORE_CASE), "")
+                        .replace(Regex("""(?:by|at)\s+\d{1,2}(?::\d{2})?\s*(?:am|pm)?""", RegexOption.IGNORE_CASE), "")
                         .trim()
                     if (title.isNotBlank()) {
                         val cat = userCategories.find { title.contains(it.name, ignoreCase = true) }?.name
@@ -1165,9 +1164,9 @@ fun LauncherScreen(
                         ezraPendingSlotTaskTitle = title
                         ezraPendingSlotTime = parsedTime
                         val reply = if (parsedTime.isNotBlank()) {
-                            "Got it—added "$title" with a $parsedTime reminder. Want me to block 30 minutes on your timeline?"
+                            "Got it—added \"$title\" with a $parsedTime reminder. Want me to block 30 minutes on your timeline?"
                         } else {
-                            "Added "$title" to your list. Want me to slot 30 minutes for it on your timeline?"
+                            "Added \"$title\" to your list. Want me to slot 30 minutes for it on your timeline?"
                         }
                         ezraCoWorkerCard = EzraCoWorkerCardData(
                             header = "EZRA · VOICE TRIAGE",
@@ -1182,7 +1181,7 @@ fun LauncherScreen(
                     }
                 }
                 lower.startsWith("add daily task") || lower.startsWith("daily task") -> {
-                    val rawTitle = spoken.replace(Regex("^(add )?daily task\s*", RegexOption.IGNORE_CASE), "").trim()
+                    val rawTitle = spoken.replace(Regex("""^(add )?daily task\s*""", RegexOption.IGNORE_CASE), "").trim()
                     if (rawTitle.isNotBlank()) {
                         val cat = userCategories.firstOrNull()?.name ?: "General"
                         val newItem = TodoItem(text = rawTitle, category = cat, plannedMinutes = 30, isDailyRepeat = true)
@@ -1197,9 +1196,9 @@ fun LauncherScreen(
                     }
                 }
                 lower.startsWith("add task") || lower.startsWith("new task") || lower.startsWith("create task") -> {
-                    var body = spoken.replace(Regex("^(add|new|create)\s+task\s*", RegexOption.IGNORE_CASE), "").trim()
+                    var body = spoken.replace(Regex("""^(add|new|create)\s+task\s*""", RegexOption.IGNORE_CASE), "").trim()
                     var mins = 30
-                    val minMatch = Regex("(\d+)\s*(min|minute|minutes)").find(body.lowercase(Locale.ENGLISH))
+                    val minMatch = Regex("""(\d+)\s*(min|minute|minutes)""").find(body.lowercase(Locale.ENGLISH))
                     if (minMatch != null) {
                         mins = minMatch.groupValues[1].toIntOrNull()?.coerceIn(10, 180) ?: 30
                         body = body.replace(minMatch.value, "", ignoreCase = true).trim()
@@ -1223,12 +1222,12 @@ fun LauncherScreen(
                     }
                 }
                 lower.startsWith("remind me") -> {
-                    val timeMatch = Regex("(\d{1,2}:\d{2})").find(spoken)
+                    val timeMatch = Regex("""(\d{1,2}:\d{2})""").find(spoken)
                     val remTime = timeMatch?.groupValues?.get(1) ?: "ALWAYS"
                     val title = spoken
-                        .replace(Regex("^remind me( to| at)?\s*", RegexOption.IGNORE_CASE), "")
-                        .replace(Regex("at\s+\d{1,2}:\d{2}", RegexOption.IGNORE_CASE), "")
-                        .replace(Regex("^to\s+", RegexOption.IGNORE_CASE), "")
+                        .replace(Regex("""^remind me( to| at)?\s*""", RegexOption.IGNORE_CASE), "")
+                        .replace(Regex("""at\s+\d{1,2}:\d{2}""", RegexOption.IGNORE_CASE), "")
+                        .replace(Regex("""^to\s+""", RegexOption.IGNORE_CASE), "")
                         .trim()
                     if (title.isNotBlank()) {
                         val cat = userCategories.firstOrNull()?.name ?: "General"
@@ -1239,11 +1238,11 @@ fun LauncherScreen(
                     }
                 }
                 lower.startsWith("schedule") || lower.startsWith("add event") -> {
-                    val timeMatch = Regex("(\d{1,2}:\d{2})").find(spoken)
+                    val timeMatch = Regex("""(\d{1,2}:\d{2})""").find(spoken)
                     val startTime = timeMatch?.groupValues?.get(1) ?: "14:00"
                     val title = spoken
-                        .replace(Regex("^(schedule|add event)\s*", RegexOption.IGNORE_CASE), "")
-                        .replace(Regex("at\s+\d{1,2}:\d{2}", RegexOption.IGNORE_CASE), "")
+                        .replace(Regex("""^(schedule|add event)\s*""", RegexOption.IGNORE_CASE), "")
+                        .replace(Regex("""at\s+\d{1,2}:\d{2}""", RegexOption.IGNORE_CASE), "")
                         .trim()
                     if (title.isNotBlank()) {
                         val ev = EventItem(title = title, startTime = startTime)
@@ -1254,7 +1253,7 @@ fun LauncherScreen(
                     }
                 }
                 lower.startsWith("complete ") || lower.startsWith("finish ") || lower.startsWith("done with ") -> {
-                    val query = spoken.replace(Regex("^(complete|finish|done with)\s+", RegexOption.IGNORE_CASE), "").trim()
+                    val query = spoken.replace(Regex("""^(complete|finish|done with)\s+""", RegexOption.IGNORE_CASE), "").trim()
                     val match = todos.find { it.text.contains(query, ignoreCase = true) }
                     if (match != null) {
                         completeAndArchiveTask(match)
@@ -6673,7 +6672,7 @@ fun EzraCommandScreen(
             // Live Spoken Transcript (User)
             if (lastHeardText.isNotBlank()) {
                 Text(
-                    text = ""$lastHeardText"",
+                    text = "\"$lastHeardText\"",
                     color = Color.White,
                     fontSize = 17.sp,
                     fontWeight = FontWeight.Medium,
