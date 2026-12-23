@@ -1737,7 +1737,7 @@ fun LauncherScreen(
                     Column(
                         modifier = Modifier
                             .fillMaxSize()
-                            .padding(start = 20.dp, end = 20.dp, top = 14.dp, bottom = 192.dp)
+                            .padding(start = 20.dp, end = 20.dp, top = 14.dp, bottom = 126.dp)
                     ) {
                         Spacer(modifier = Modifier.height(6.dp))
 
@@ -6180,7 +6180,7 @@ fun HalfMoonRotaryWheel(
     val haptic = LocalHapticFeedback.current
     val scope = rememberCoroutineScope()
 
-    // 6 Slots around 360° (60° per wedge) -> 3 wedge sectors visible in the top half-moon dome
+    // 6 Slots around 360° -> 3 slots visible across the sleek low-profile arch
     val slotIds = remember(ezraEnabled) {
         if (ezraEnabled) {
             listOf("EZRA", "SEARCH", "MESSAGES", "BROWSER", "CUSTOM", "DIALER")
@@ -6209,15 +6209,11 @@ fun HalfMoonRotaryWheel(
         else -> ""
     }
 
-    val activeIndex = normalizedIndex(rotationDeg.value)
-    // Next two hidden slots on the bottom half (previewed subtly inside the bottom recessed hub)
-    val hiddenLeftIdx = (activeIndex + 2) % slotCount
-    val hiddenRightIdx = (activeIndex + 3) % slotCount
-
     BoxWithConstraints(
         contentAlignment = Alignment.BottomCenter,
         modifier = Modifier
             .fillMaxWidth()
+            .height(118.dp)
             .clipToBounds()
             .pointerInput(slotCount) {
                 detectHorizontalDragGestures(
@@ -6243,7 +6239,7 @@ fun HalfMoonRotaryWheel(
                         }
                     },
                     onHorizontalDrag = { _, dragAmount ->
-                        val newDeg = rotationDeg.value + (dragAmount * 0.36f)
+                        val newDeg = rotationDeg.value + (dragAmount * 0.34f)
                         scope.launch {
                             rotationDeg.snapTo(newDeg)
                         }
@@ -6256,25 +6252,25 @@ fun HalfMoonRotaryWheel(
                 )
             }
     ) {
-        val outerRadiusDp = maxWidth / 2f
-        val innerHubRadiusDp = outerRadiusDp * 0.30f
-        val itemRingRadiusDp = outerRadiusDp * 0.67f
-        val pivotYOffsetDp = 0.dp
-        val domeHeightDp = outerRadiusDp + 2.dp
+        val domeHeightDp = 118.dp
+        // Wider virtual radius with pivot tucked below the bottom bezel -> gentle edge-to-edge arch, zero side gap
+        val outerRadiusDp = maxWidth * 0.78f
+        val pivotBelowBottomDp = (outerRadiusDp - domeHeightDp + 2.dp).coerceAtLeast(10.dp)
+        val itemRingRadiusDp = outerRadiusDp - 44.dp
+        val visualSlotSpreadDeg = 32f // Maps each 60° logical step to a crisp 32° visual arc so 3 slots fit cleanly edge-to-edge
 
-        // 1. Segmented Half-Moon Wedge Dome + Rotating Radial Dividers + Active Center Glow
+        // 1. Low-Profile Full-Width Arch + Rotating Radial Dividers + Active Center Spotlight
         Canvas(
             modifier = Modifier
                 .fillMaxWidth()
                 .height(domeHeightDp)
         ) {
             val outerR = outerRadiusDp.toPx()
-            val innerR = innerHubRadiusDp.toPx()
             val cx = size.width / 2f
-            val cy = size.height + pivotYOffsetDp.toPx()
+            val cy = size.height + pivotBelowBottomDp.toPx()
             val centerPt = Offset(cx, cy)
 
-            // Outer dark charcoal half-moon dome fill
+            // Outer dark charcoal arch fill
             drawCircle(
                 brush = Brush.radialGradient(
                     colors = listOf(Color(0xFF1E2024), Color(0xFF111316)),
@@ -6285,72 +6281,66 @@ fun HalfMoonRotaryWheel(
                 center = centerPt
             )
 
-            // Subtle spotlight highlight on the active top-center 60° wedge (-120° to -60°)
+            // Subtle spotlight highlight on the active top-center sector
             drawArc(
                 brush = Brush.radialGradient(
                     colors = listOf(
                         Color.White.copy(alpha = 0.14f),
-                        Color.White.copy(alpha = 0.03f)
+                        Color.White.copy(alpha = 0.02f)
                     ),
-                    center = Offset(cx, cy - outerR * 0.65f),
-                    radius = outerR * 0.65f
+                    center = Offset(cx, size.height * 0.35f),
+                    radius = outerR * 0.42f
                 ),
-                startAngle = -120f,
-                sweepAngle = 60f,
+                startAngle = -90f - (visualSlotSpreadDeg / 2f),
+                sweepAngle = visualSlotSpreadDeg,
                 useCenter = true,
                 topLeft = Offset(cx - outerR, cy - outerR),
                 size = Size(outerR * 2f, outerR * 2f)
             )
 
-            // Rotating radial wedge divider lines (6 dividers, 60° apart, offset by 30° from icons)
+            // Rotating radial wedge dividers aligned to the visual arc spacing
+            val rotScale = visualSlotSpreadDeg / stepDeg
             for (i in 0 until slotCount) {
-                val dividerAngleDeg = -90.0 + (i * stepDeg) + (stepDeg / 2.0) + rotationDeg.value
-                val rad = dividerAngleDeg * PI / 180.0
-                val startX = cx + (cos(rad) * innerR).toFloat()
-                val startY = cy + (sin(rad) * innerR).toFloat()
-                val endX = cx + (cos(rad) * outerR).toFloat()
-                val endY = cy + (sin(rad) * outerR).toFloat()
-                drawLine(
-                    color = Color.White.copy(alpha = 0.16f),
-                    start = Offset(startX, startY),
-                    end = Offset(endX, endY),
-                    strokeWidth = 1.dp.toPx()
-                )
+                val rawLogical = (i * stepDeg) + (stepDeg / 2f) + rotationDeg.value
+                val normLogical = ((rawLogical % 360f) + 540f) % 360f - 180f
+                val visualAngle = -90.0 + (normLogical * rotScale)
+                if (abs(normLogical) <= 115f) {
+                    val rad = visualAngle * PI / 180.0
+                    val innerR = (outerR - domeHeightDp.toPx() * 1.15f).coerceAtLeast(0f)
+                    val startX = cx + (cos(rad) * innerR).toFloat()
+                    val startY = cy + (sin(rad) * innerR).toFloat()
+                    val endX = cx + (cos(rad) * outerR).toFloat()
+                    val endY = cy + (sin(rad) * outerR).toFloat()
+                    drawLine(
+                        color = Color.White.copy(alpha = 0.15f),
+                        start = Offset(startX, startY),
+                        end = Offset(endX, endY),
+                        strokeWidth = 1.dp.toPx()
+                    )
+                }
             }
 
             // Crisp outer rim arc
             drawCircle(
-                color = Color.White.copy(alpha = 0.24f),
+                color = Color.White.copy(alpha = 0.26f),
                 radius = outerR,
                 center = centerPt,
                 style = Stroke(width = 1.2.dp.toPx())
             )
-
-            // Inner recessed bottom dome (holds subtle preview icons of hidden apps)
-            drawCircle(
-                color = Color(0xFF0A0B0D),
-                radius = innerR,
-                center = centerPt
-            )
-            drawCircle(
-                color = Color.White.copy(alpha = 0.18f),
-                radius = innerR,
-                center = centerPt,
-                style = Stroke(width = 1.dp.toPx())
-            )
         }
 
-        // 2. Rotating Wedge Icons & Labels (3 Visible in Top Half-Moon, Remaining 3 Rise Smoothly from Below)
+        // 2. Rotating Icons & Labels along the Gentle Low-Profile Arch
+        val rotScale = visualSlotSpreadDeg / stepDeg
         slotIds.forEachIndexed { idx, slotId ->
             val rawAngle = (idx * stepDeg) + rotationDeg.value
             val normAngle = ((rawAngle % 360f) + 540f) % 360f - 180f // 0° = top-center
             val distFromCenter = abs(normAngle)
 
             if (distFromCenter <= 105f) {
-                val rad = normAngle * PI / 180.0
+                val visualDeg = normAngle * rotScale
+                val rad = visualDeg * PI / 180.0
                 val xOffsetDp = (sin(rad) * itemRingRadiusDp.value).dp
-                // Position measured upward from bottom pivot
-                val yFromBottomDp = (cos(rad) * itemRingRadiusDp.value).dp - pivotYOffsetDp
+                val yFromBottomDp = (cos(rad) * itemRingRadiusDp.value).dp - pivotBelowBottomDp
 
                 val isCenter = distFromCenter < 24f
                 val alpha = when {
@@ -6358,10 +6348,10 @@ fun HalfMoonRotaryWheel(
                     else -> ((105f - distFromCenter) / 41f).coerceIn(0f, 1f)
                 }
                 val itemScale = when {
-                    distFromCenter <= 25f -> 1.08f - (distFromCenter / 25f) * 0.08f
-                    distFromCenter <= 65f -> 1.0f - ((distFromCenter - 25f) / 40f) * 0.12f
-                    else -> 0.88f - ((distFromCenter - 65f) / 40f) * 0.18f
-                }.coerceIn(0.68f, 1.12f)
+                    distFromCenter <= 25f -> 1.06f - (distFromCenter / 25f) * 0.06f
+                    distFromCenter <= 65f -> 1.0f - ((distFromCenter - 25f) / 40f) * 0.10f
+                    else -> 0.90f - ((distFromCenter - 65f) / 40f) * 0.18f
+                }.coerceIn(0.70f, 1.08f)
 
                 val isEzraSlot = slotId == "EZRA"
                 val isEzraActive = isEzraSlot && (isEzraListening || isEzraSpeaking)
@@ -6370,7 +6360,7 @@ fun HalfMoonRotaryWheel(
                     horizontalAlignment = Alignment.CenterHorizontally,
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
-                        .offset(x = xOffsetDp, y = -(yFromBottomDp - 28.dp))
+                        .offset(x = xOffsetDp, y = -(yFromBottomDp - 30.dp))
                         .scale(itemScale)
                         .alpha(alpha)
                         .combinedClickable(
@@ -6408,11 +6398,10 @@ fun HalfMoonRotaryWheel(
                             }
                         )
                 ) {
-                    // Circular Icon Container with Glow Ring for Active Center Slot
                     Box(
                         contentAlignment = Alignment.Center,
                         modifier = Modifier
-                            .size(if (isCenter) 52.dp else 44.dp)
+                            .size(if (isCenter) 48.dp else 40.dp)
                             .clip(CircleShape)
                             .background(
                                 when {
@@ -6422,7 +6411,7 @@ fun HalfMoonRotaryWheel(
                                 }
                             )
                             .border(
-                                width = if (isCenter) 1.6.dp else 1.dp,
+                                width = if (isCenter) 1.5.dp else 1.dp,
                                 color = if (isCenter) Color.White.copy(alpha = 0.85f) else Color.White.copy(alpha = 0.22f),
                                 shape = CircleShape
                             )
@@ -6437,26 +6426,26 @@ fun HalfMoonRotaryWheel(
                                 imageVector = Icons.Default.Search,
                                 contentDescription = "Search",
                                 tint = iconTint,
-                                modifier = Modifier.size(21.dp)
+                                modifier = Modifier.size(20.dp)
                             )
                             "DIALER" -> Icon(
                                 imageVector = Icons.Default.Call,
                                 contentDescription = "Dialer",
                                 tint = iconTint,
-                                modifier = Modifier.size(20.dp)
+                                modifier = Modifier.size(19.dp)
                             )
                             "MESSAGES" -> Icon(
                                 imageVector = Icons.Default.Email,
                                 contentDescription = "Messages",
                                 tint = iconTint,
-                                modifier = Modifier.size(20.dp)
+                                modifier = Modifier.size(19.dp)
                             )
                             "BROWSER" -> WorldGlobeVectorIcon(tint = iconTint)
                             "CUSTOM" -> Icon(
                                 imageVector = if (hasCustomApp) Icons.Default.Star else Icons.Default.Add,
                                 contentDescription = "Custom App",
                                 tint = iconTint,
-                                modifier = Modifier.size(21.dp)
+                                modifier = Modifier.size(20.dp)
                             )
                         }
                     }
@@ -6466,7 +6455,7 @@ fun HalfMoonRotaryWheel(
                     Text(
                         text = slotShortLabel(slotId),
                         color = if (isCenter) Color.White else Color.White.copy(alpha = 0.65f),
-                        fontSize = if (isCenter) 10.sp else 9.sp,
+                        fontSize = if (isCenter) 9.5.sp else 8.5.sp,
                         fontWeight = if (isCenter) FontWeight.Bold else FontWeight.Medium,
                         letterSpacing = 0.9.sp,
                         maxLines = 1
@@ -6474,52 +6463,8 @@ fun HalfMoonRotaryWheel(
                 }
             }
         }
-
-        // 3. Subtle Bottom Recessed Hub Preview (Shows 2 hidden apps tucked below; tap to spin them up)
-        Row(
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            modifier = Modifier
-                .align(Alignment.BottomCenter)
-                .padding(bottom = 8.dp)
-        ) {
-            listOf(hiddenLeftIdx, hiddenRightIdx).forEach { hiddenIdx ->
-                val hiddenId = slotIds[hiddenIdx]
-                Box(
-                    contentAlignment = Alignment.Center,
-                    modifier = Modifier
-                        .size(24.dp)
-                        .clip(CircleShape)
-                        .clickable {
-                            val rawAngle = (hiddenIdx * stepDeg) + rotationDeg.value
-                            val normAngle = ((rawAngle % 360f) + 540f) % 360f - 180f
-                            scope.launch {
-                                rotationDeg.animateTo(
-                                    targetValue = rotationDeg.value - normAngle,
-                                    animationSpec = spring(
-                                        dampingRatio = Spring.DampingRatioMediumBouncy,
-                                        stiffness = Spring.StiffnessLow
-                                    )
-                                )
-                            }
-                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                        }
-                ) {
-                    val dimTint = Color.White.copy(alpha = 0.35f)
-                    when (hiddenId) {
-                        "EZRA" -> EzraOrbVectorIcon(tint = dimTint, pulseScale = 0.72f)
-                        "SEARCH" -> Icon(Icons.Default.Search, contentDescription = null, tint = dimTint, modifier = Modifier.size(14.dp))
-                        "DIALER" -> Icon(Icons.Default.Call, contentDescription = null, tint = dimTint, modifier = Modifier.size(14.dp))
-                        "MESSAGES" -> Icon(Icons.Default.Email, contentDescription = null, tint = dimTint, modifier = Modifier.size(14.dp))
-                        "BROWSER" -> Icon(Icons.Default.Star, contentDescription = null, tint = dimTint, modifier = Modifier.size(14.dp))
-                        else -> Icon(Icons.Default.Star, contentDescription = null, tint = dimTint, modifier = Modifier.size(14.dp))
-                    }
-                }
-            }
-        }
     }
 }
-
 
 // --- EZRA OFFLINE CO-WORKER INTELLIGENCE HELPERS ---
 fun formatMinutesTo24h(totalMinutes: Int): String {
