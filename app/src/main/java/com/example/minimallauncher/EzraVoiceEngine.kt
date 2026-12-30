@@ -344,7 +344,7 @@ fun EzraCommandScreen(
             // Live Spoken Transcript (User)
             if (lastHeardText.isNotBlank()) {
                 Text(
-                    text = ""$lastHeardText"",
+                    text = "\"$lastHeardText\"",
                     color = Color.White,
                     fontSize = 17.sp,
                     fontWeight = FontWeight.Medium,
