@@ -146,66 +146,6 @@ import kotlin.math.roundToInt
 import kotlin.math.sqrt
 import kotlin.random.Random
 
-val PLANNED_MINUTES_OPTIONS = listOf(20, 30, 60, 120)
-val BLOCKER_OPTIONS = listOf("None", "Waiting Approval", "Unclear Next Step", "Deprioritized")
-
-data class UserCategory(
-    val name: String,
-    val isHighImpact: Boolean = true
-)
-
-data class TodoItem(
-    val id: String = UUID.randomUUID().toString(),
-    val text: String,
-    val category: String,
-    val plannedMinutes: Int = 30,
-    val blocker: String = "None",
-    val createdAtMs: Long = System.currentTimeMillis(),
-    val completedAtMs: Long = 0L,
-    val isDailyRepeat: Boolean = false,
-    val reminderTime: String = "" // "", "ALWAYS", or "HH:mm" (24h)
-)
-
-data class EventItem(
-    val id: String = UUID.randomUUID().toString(),
-    val title: String,
-    val startTime: String = "12:00",
-    val endTime: String = "",
-    val isCompleted: Boolean = false,
-    val completedAtMs: Long = 0L,
-    val isDailyRepeat: Boolean = false
-)
-
-data class AppInfo(
-    val label: String,
-    val packageName: String,
-    val className: String,
-    val userHandle: UserHandle,
-    val userSerialNumber: Long,
-    val isWorkProfile: Boolean
-) {
-    val uniqueKey: String get() = "${packageName}_${className}_${userSerialNumber}"
-}
-
-data class WellnessPopupData(
-    val type: String,
-    val title: String,
-    val subtitle: String,
-    val bullets: List<String>
-)
-
-data class EzraActionChip(
-    val label: String,
-    val actionId: String
-)
-
-data class EzraCoWorkerCardData(
-    val header: String,
-    val message: String,
-    val actions: List<EzraActionChip> = emptyList(),
-    val followUpYesAction: String? = null
-)
-
 var globalLauncherContext: Context? = null
 private val backupExecutor = java.util.concurrent.Executors.newSingleThreadExecutor()
 
@@ -297,6 +237,9 @@ fun LauncherScreen(
     var ezraApiKey by remember { mutableStateOf(prefs.getString("cfg_ezra_api_key", "") ?: "") }
     var ezraProactiveMode by remember { mutableStateOf(prefs.getBoolean("cfg_ezra_proactive", true)) }
     var ezraTwoWayFollowUp by remember { mutableStateOf(prefs.getBoolean("cfg_ezra_followup", true)) }
+    val lifeOsDb = remember { EzraLifeOsDb(context) }
+    var isDawnTheme by remember { mutableStateOf(prefs.getBoolean("cfg_dawn_theme", false)) }
+    var showLifeOsScreen by remember { mutableStateOf(false) }
     var showEzraCommandScreen by remember { mutableStateOf(false) }
     var ezraLastHeardText by remember { mutableStateOf("") }
     var ezraStatusText by remember { mutableStateOf("") }
@@ -788,6 +731,7 @@ fun LauncherScreen(
                 isEzraSpeaking = false
                 showEzraCommandScreen = false
             }
+            showLifeOsScreen -> showLifeOsScreen = false
             showControlCenterModal -> showControlCenterModal = false
             showAnalyticsModal -> showAnalyticsModal = false
             showCompletedModal -> showCompletedModal = false
@@ -1437,6 +1381,7 @@ fun LauncherScreen(
 
     val activeScreenState = when {
         focusedTask != null -> "FOCUS"
+        showLifeOsScreen -> "LIFE_OS"
         showEzraCommandScreen -> "EZRA_COMMAND"
         showControlCenterModal -> "CONTROL_CENTER"
         showAnalyticsModal -> "ANALYTICS"
@@ -1445,6 +1390,8 @@ fun LauncherScreen(
         else -> "HOME"
     }
 
+    val activeGlassPalette = if (isDawnTheme) DawnGlassPalette else MidnightGlassPalette
+    CompositionLocalProvider(LocalEzraGlass provides activeGlassPalette) {
     AnimatedContent(
         targetState = activeScreenState,
         transitionSpec = {
@@ -1467,6 +1414,26 @@ fun LauncherScreen(
                         }
                     )
                 }
+            }
+            "LIFE_OS" -> {
+                EzraLifeOsScreen(
+                    db = lifeOsDb,
+                    todos = todos,
+                    completedTodos = completedTodos,
+                    workedSecondsToday = displayedWorkSeconds,
+                    isDawnTheme = isDawnTheme,
+                    onToggleTheme = { dawn ->
+                        isDawnTheme = dawn
+                        prefs.edit().putBoolean("cfg_dawn_theme", dawn).apply()
+                    },
+                    onQuickAddTask = { title, pillar ->
+                        val cat = userCategories.firstOrNull()?.name ?: pillar
+                        val item = TodoItem(text = title, category = cat, pillar = pillar)
+                        todos = listOf(item) + todos
+                        saveTodos(prefs, "saved_todos", todos)
+                    },
+                    onClose = { showLifeOsScreen = false }
+                )
             }
             "EZRA_COMMAND" -> {
                 EzraCommandScreen(
@@ -1725,7 +1692,7 @@ fun LauncherScreen(
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
-                        .background(Color.Black)
+                        .background(ezraAmbientBackgroundBrush())
                         .pointerInput(Unit) {
                             detectHorizontalDragGestures { _, dragAmount ->
                                 if (enableSwipeQr && dragAmount > 50f) {
@@ -1825,6 +1792,23 @@ fun LauncherScreen(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
+                                // Life OS Pill (Opens Ezra 2.0 Personal Life Operating System)
+                                Box(
+                                    contentAlignment = Alignment.Center,
+                                    modifier = Modifier
+                                        .clip(CircleShape)
+                                        .background(LocalEzraGlass.current.accentEmerald)
+                                        .clickable { showLifeOsScreen = true }
+                                        .padding(horizontal = 11.dp, vertical = 6.5.dp)
+                                ) {
+                                    Text(
+                                        text = "✦ Life OS",
+                                        color = Color(0xFF041014),
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                }
+
                                 // Tasks Pill
                                 Box(
                                     contentAlignment = Alignment.Center,
@@ -2492,6 +2476,8 @@ fun LauncherScreen(
         }
     }
 
+    }
+
     // --- ROUNDED POP-UP SHEET FOR (+ New) TASK OR TIMELINE EVENT ---
     if (showNewItemModal) {
         AlertDialog(
@@ -2863,7 +2849,7 @@ fun LauncherScreen(
                     OutlinedTextField(
                         value = newCategoryName,
                         onValueChange = { newCategoryName = it },
-                        placeholder = { Text("e.g., MCOP, Drafting, Claims...", color = Color.White.copy(alpha = 0.4f)) },
+                        placeholder = { Text("e.g., Work, Study, Fitness, Personal...", color = Color.White.copy(alpha = 0.4f)) },
                         singleLine = true,
                         shape = RoundedCornerShape(14.dp),
                         colors = OutlinedTextFieldDefaults.colors(
@@ -5370,7 +5356,7 @@ fun MinimalSplashScreen() {
             }
             Spacer(modifier = Modifier.height(18.dp))
             Text(
-                text = "MINIMAL LAUNCHER",
+                text = "EZRA LAUNCHER",
                 color = Color.White,
                 fontSize = 14.sp,
                 fontWeight = FontWeight.Bold,
@@ -5378,7 +5364,7 @@ fun MinimalSplashScreen() {
             )
             Spacer(modifier = Modifier.height(6.dp))
             Text(
-                text = "FOCUS · CLARITY · ZERO CLUTTER",
+                text = "PLAN · ACT · REFLECT · GROW",
                 color = Color.White.copy(alpha = 0.45f),
                 fontSize = 9.5.sp,
                 letterSpacing = 2.sp
@@ -6058,804 +6044,3 @@ fun uninstallApp(context: Context, app: AppInfo) {
 }
 
 
-fun generateCasualEzraReply(
-    lower: String,
-    todos: List<TodoItem>,
-    events: List<EventItem>,
-    workedSeconds: Long
-): String {
-    val topTask = todos.firstOrNull()?.text
-    val workedMins = workedSeconds / 60
-    return when {
-        lower.contains("hello") || lower.contains("hi ") || lower == "hi" || lower.contains("hey") -> listOf(
-            "Hey! Good to hear you. What are we tackling?",
-            "Hey there! I'm right here—what's on your mind?",
-            "Hi! Ready when you are. Want to knock out a task or just chat?"
-        ).random()
-        lower.contains("how are you") || lower.contains("how's it going") || lower.contains("what's up") -> listOf(
-            "Running smooth and ready to help. How's your energy holding up?",
-            "All systems good on my end! You've logged $workedMins minutes today—how are you feeling?",
-            "Doing great! Just keeping an eye on your list so you don't have to."
-        ).random()
-        lower.contains("tired") || lower.contains("exhausted") || lower.contains("sleepy") || lower.contains("stressed") -> listOf(
-            "Sounds like you've been pushing hard. Step away for five minutes, grab some water, and reset.",
-            "Take a breather—seriously. A short 5-minute break will save you an hour of burnout.",
-            "Don't force it right now. Rest your eyes for a couple minutes, then we'll pick one easy win."
-        ).random()
-        lower.contains("bored") || lower.contains("procrastinat") || lower.contains("don't feel like") -> {
-            if (topTask != null) {
-                "Tell you what—just give $topTask five minutes. If you still hate it after five, we stop."
-            } else {
-                "Your list is clear anyway! Enjoy the downtime or pick something fun to build."
-            }
-        }
-        lower.contains("what should i do") || lower.contains("next") -> {
-            if (topTask != null) {
-                "I'd jump on $topTask next. Want me to start the timer?"
-            } else {
-                "Nothing urgent on the board. You're ahead of the game today."
-            }
-        }
-        lower.contains("thank") || lower.contains("thanks") -> listOf(
-            "Anytime! That's what I'm here for.",
-            "Always got your back.",
-            "No problem at all. Let me know when you need me."
-        ).random()
-        lower.contains("who are you") || lower.contains("your name") -> {
-            "I'm Ezra—your minimalist companion. I keep your day organized and keep you company while you work."
-        }
-        lower.contains("motivate") || lower.contains("inspire") -> listOf(
-            "Small wins stack up fast. Pick one task, hit focus for 20 minutes, and watch the momentum kick in.",
-            "You don't need a perfect day—just one focused block right now. Let's get it.",
-            "Future you is going to be glad you started now. Let's knock one out."
-        ).random()
-        lower.contains("good night") || lower.contains("bye") -> listOf(
-            "Good night! Rest well, I'll have your daily list ready tomorrow.",
-            "Catch you later! Take it easy.",
-            "See you soon—rest up!"
-        ).random()
-        else -> listOf(
-            "I hear you. If you want me to add that as a task, just say 'add task'—or we can just keep rolling.",
-            "Gotcha. Let me know if you want to lock in on ${topTask ?: "something new"} or check your timeline.",
-            "Fair enough! By the way, you can also paste a free Gemini API key in Control Hub if you want me to chat about anything."
-        ).random()
-    }
-}
-
-suspend fun askEzraGemini(apiKey: String, userMessage: String, contextSummary: String): String? = withContext(Dispatchers.IO) {
-    runCatching {
-        val url = URL("https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key=$apiKey")
-        val conn = (url.openConnection() as HttpURLConnection).apply {
-            requestMethod = "POST"
-            connectTimeout = 8000
-            readTimeout = 8000
-            doOutput = true
-            setRequestProperty("Content-Type", "application/json")
-        }
-        val prompt = "You are Ezra, a warm, witty, casual companion built into the user's minimalist Android launcher (like a friendly Jarvis). Reply naturally in 1 to 2 short spoken sentences—no markdown, no bullet points. Live launcher context: $contextSummary. User said: $userMessage"
-        val body = JSONObject().apply {
-            put("contents", JSONArray().put(
-                JSONObject().put("parts", JSONArray().put(
-                    JSONObject().put("text", prompt)
-                ))
-            ))
-        }
-        conn.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
-        if (conn.responseCode in 200..299) {
-            val resp = conn.inputStream.bufferedReader().use { it.readText() }
-            val root = JSONObject(resp)
-            val candidates = root.optJSONArray("candidates")
-            val text = candidates?.optJSONObject(0)
-                ?.optJSONObject("content")
-                ?.optJSONArray("parts")
-                ?.optJSONObject(0)
-                ?.optString("text", "")
-                ?.replace("*", "")
-                ?.trim()
-            if (!text.isNullOrBlank()) text else null
-        } else null
-    }.getOrNull()
-}
-
-
-@OptIn(ExperimentalFoundationApi::class)
-@Composable
-fun HalfMoonRotaryWheel(
-    ezraEnabled: Boolean,
-    isEzraListening: Boolean,
-    isEzraSpeaking: Boolean,
-    ezraRmsLevel: Float,
-    pulseScale: Float,
-    hasCustomApp: Boolean,
-    customAppLabel: String,
-    onEzraClick: () -> Unit,
-    onEzraLongClick: () -> Unit,
-    onSearchClick: () -> Unit,
-    onDialerClick: () -> Unit,
-    onMessagesClick: () -> Unit,
-    onBrowserClick: () -> Unit,
-    onCustomAppClick: () -> Unit,
-    onCustomAppLongClick: () -> Unit
-) {
-    val haptic = LocalHapticFeedback.current
-    val scope = rememberCoroutineScope()
-
-    // 6 Slots around 360° -> 3 slots visible across the sleek low-profile arch
-    val slotIds = remember(ezraEnabled) {
-        if (ezraEnabled) {
-            listOf("EZRA", "SEARCH", "MESSAGES", "BROWSER", "CUSTOM", "DIALER")
-        } else {
-            listOf("SEARCH", "MESSAGES", "BROWSER", "CUSTOM", "DIALER", "SEARCH")
-        }
-    }
-    val slotCount = slotIds.size
-    val stepDeg = 360f / slotCount
-
-    val rotationDeg = remember { Animatable(0f) }
-    var lastSnappedIndex by remember { mutableIntStateOf(0) }
-
-    fun normalizedIndex(deg: Float): Int {
-        val raw = ((-deg) / stepDeg).roundToInt()
-        return ((raw % slotCount) + slotCount) % slotCount
-    }
-
-    fun slotShortLabel(slotId: String): String = when (slotId) {
-        "EZRA" -> if (isEzraListening) "LISTEN" else "EZRA"
-        "SEARCH" -> "SEARCH"
-        "DIALER" -> "PHONE"
-        "MESSAGES" -> "MAIL"
-        "BROWSER" -> "WEB"
-        "CUSTOM" -> customAppLabel.uppercase(Locale.ENGLISH).take(7)
-        else -> ""
-    }
-
-    BoxWithConstraints(
-        contentAlignment = Alignment.BottomCenter,
-        modifier = Modifier
-            .fillMaxWidth()
-            .height(118.dp)
-            .clipToBounds()
-            .pointerInput(slotCount) {
-                detectHorizontalDragGestures(
-                    onDragEnd = {
-                        val targetStep = (rotationDeg.value / stepDeg).roundToInt() * stepDeg
-                        scope.launch {
-                            rotationDeg.animateTo(
-                                targetValue = targetStep,
-                                animationSpec = spring(
-                                    dampingRatio = Spring.DampingRatioMediumBouncy,
-                                    stiffness = Spring.StiffnessLow
-                                )
-                            )
-                        }
-                    },
-                    onDragCancel = {
-                        val targetStep = (rotationDeg.value / stepDeg).roundToInt() * stepDeg
-                        scope.launch {
-                            rotationDeg.animateTo(
-                                targetStep,
-                                spring(Spring.DampingRatioMediumBouncy, Spring.StiffnessLow)
-                            )
-                        }
-                    },
-                    onHorizontalDrag = { _, dragAmount ->
-                        val newDeg = rotationDeg.value + (dragAmount * 0.34f)
-                        scope.launch {
-                            rotationDeg.snapTo(newDeg)
-                        }
-                        val idx = normalizedIndex(newDeg)
-                        if (idx != lastSnappedIndex) {
-                            lastSnappedIndex = idx
-                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                        }
-                    }
-                )
-            }
-    ) {
-        val domeHeightDp = 118.dp
-        // Wider virtual radius with pivot tucked below the bottom bezel -> gentle edge-to-edge arch, zero side gap
-        val outerRadiusDp = maxWidth * 0.78f
-        val pivotBelowBottomDp = (outerRadiusDp - domeHeightDp + 2.dp).coerceAtLeast(10.dp)
-        val itemRingRadiusDp = outerRadiusDp - 44.dp
-        val visualSlotSpreadDeg = 32f // Maps each 60° logical step to a crisp 32° visual arc so 3 slots fit cleanly edge-to-edge
-
-        // 1. Low-Profile Full-Width Arch + Rotating Radial Dividers + Active Center Spotlight
-        Canvas(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(domeHeightDp)
-        ) {
-            val outerR = outerRadiusDp.toPx()
-            val cx = size.width / 2f
-            val cy = size.height + pivotBelowBottomDp.toPx()
-            val centerPt = Offset(cx, cy)
-
-            // Outer dark charcoal arch fill
-            drawCircle(
-                brush = Brush.radialGradient(
-                    colors = listOf(Color(0xFF1E2024), Color(0xFF111316)),
-                    center = centerPt,
-                    radius = outerR
-                ),
-                radius = outerR,
-                center = centerPt
-            )
-
-            // Subtle spotlight highlight on the active top-center sector
-            drawArc(
-                brush = Brush.radialGradient(
-                    colors = listOf(
-                        Color.White.copy(alpha = 0.14f),
-                        Color.White.copy(alpha = 0.02f)
-                    ),
-                    center = Offset(cx, size.height * 0.35f),
-                    radius = outerR * 0.42f
-                ),
-                startAngle = -90f - (visualSlotSpreadDeg / 2f),
-                sweepAngle = visualSlotSpreadDeg,
-                useCenter = true,
-                topLeft = Offset(cx - outerR, cy - outerR),
-                size = Size(outerR * 2f, outerR * 2f)
-            )
-
-            // Rotating radial wedge dividers aligned to the visual arc spacing
-            val rotScale = visualSlotSpreadDeg / stepDeg
-            for (i in 0 until slotCount) {
-                val rawLogical = (i * stepDeg) + (stepDeg / 2f) + rotationDeg.value
-                val normLogical = ((rawLogical % 360f) + 540f) % 360f - 180f
-                val visualAngle = -90.0 + (normLogical * rotScale)
-                if (abs(normLogical) <= 115f) {
-                    val rad = visualAngle * PI / 180.0
-                    val innerR = (outerR - domeHeightDp.toPx() * 1.15f).coerceAtLeast(0f)
-                    val startX = cx + (cos(rad) * innerR).toFloat()
-                    val startY = cy + (sin(rad) * innerR).toFloat()
-                    val endX = cx + (cos(rad) * outerR).toFloat()
-                    val endY = cy + (sin(rad) * outerR).toFloat()
-                    drawLine(
-                        color = Color.White.copy(alpha = 0.15f),
-                        start = Offset(startX, startY),
-                        end = Offset(endX, endY),
-                        strokeWidth = 1.dp.toPx()
-                    )
-                }
-            }
-
-            // Crisp outer rim arc
-            drawCircle(
-                color = Color.White.copy(alpha = 0.26f),
-                radius = outerR,
-                center = centerPt,
-                style = Stroke(width = 1.2.dp.toPx())
-            )
-        }
-
-        // 2. Rotating Icons & Labels along the Gentle Low-Profile Arch
-        val rotScale = visualSlotSpreadDeg / stepDeg
-        slotIds.forEachIndexed { idx, slotId ->
-            val rawAngle = (idx * stepDeg) + rotationDeg.value
-            val normAngle = ((rawAngle % 360f) + 540f) % 360f - 180f // 0° = top-center
-            val distFromCenter = abs(normAngle)
-
-            if (distFromCenter <= 105f) {
-                val visualDeg = normAngle * rotScale
-                val rad = visualDeg * PI / 180.0
-                val xOffsetDp = (sin(rad) * itemRingRadiusDp.value).dp
-                val yFromBottomDp = (cos(rad) * itemRingRadiusDp.value).dp - pivotBelowBottomDp
-
-                val isCenter = distFromCenter < 24f
-                val alpha = when {
-                    distFromCenter <= 64f -> 1f
-                    else -> ((105f - distFromCenter) / 41f).coerceIn(0f, 1f)
-                }
-                val itemScale = when {
-                    distFromCenter <= 25f -> 1.06f - (distFromCenter / 25f) * 0.06f
-                    distFromCenter <= 65f -> 1.0f - ((distFromCenter - 25f) / 40f) * 0.10f
-                    else -> 0.90f - ((distFromCenter - 65f) / 40f) * 0.18f
-                }.coerceIn(0.70f, 1.08f)
-
-                val isEzraSlot = slotId == "EZRA"
-                val isEzraActive = isEzraSlot && (isEzraListening || isEzraSpeaking)
-
-                Column(
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    modifier = Modifier
-                        .align(Alignment.BottomCenter)
-                        .offset(x = xOffsetDp, y = -(yFromBottomDp - 30.dp))
-                        .scale(itemScale)
-                        .alpha(alpha)
-                        .combinedClickable(
-                            onClick = {
-                                if (isCenter) {
-                                    when (slotId) {
-                                        "EZRA" -> onEzraClick()
-                                        "SEARCH" -> onSearchClick()
-                                        "DIALER" -> onDialerClick()
-                                        "MESSAGES" -> onMessagesClick()
-                                        "BROWSER" -> onBrowserClick()
-                                        "CUSTOM" -> onCustomAppClick()
-                                    }
-                                } else {
-                                    val delta = -normAngle
-                                    scope.launch {
-                                        rotationDeg.animateTo(
-                                            targetValue = rotationDeg.value + delta,
-                                            animationSpec = spring(
-                                                dampingRatio = Spring.DampingRatioMediumBouncy,
-                                                stiffness = Spring.StiffnessLow
-                                            )
-                                        )
-                                    }
-                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                }
-                            },
-                            onLongClick = {
-                                if (isCenter) {
-                                    when (slotId) {
-                                        "EZRA" -> onEzraLongClick()
-                                        "CUSTOM" -> onCustomAppLongClick()
-                                    }
-                                }
-                            }
-                        )
-                ) {
-                    Box(
-                        contentAlignment = Alignment.Center,
-                        modifier = Modifier
-                            .size(if (isCenter) 48.dp else 40.dp)
-                            .clip(CircleShape)
-                            .background(
-                                when {
-                                    isEzraActive -> Color.White
-                                    isCenter -> Color(0xFF23262C)
-                                    else -> Color(0xFF1A1C21)
-                                }
-                            )
-                            .border(
-                                width = if (isCenter) 1.5.dp else 1.dp,
-                                color = if (isCenter) Color.White.copy(alpha = 0.85f) else Color.White.copy(alpha = 0.22f),
-                                shape = CircleShape
-                            )
-                    ) {
-                        val iconTint = if (isEzraActive) Color.Black else Color.White
-                        when (slotId) {
-                            "EZRA" -> EzraOrbVectorIcon(
-                                tint = iconTint,
-                                pulseScale = if (isEzraListening) (1f + ezraRmsLevel * 0.35f) else if (isEzraSpeaking) pulseScale else 1f
-                            )
-                            "SEARCH" -> Icon(
-                                imageVector = Icons.Default.Search,
-                                contentDescription = "Search",
-                                tint = iconTint,
-                                modifier = Modifier.size(20.dp)
-                            )
-                            "DIALER" -> Icon(
-                                imageVector = Icons.Default.Call,
-                                contentDescription = "Dialer",
-                                tint = iconTint,
-                                modifier = Modifier.size(19.dp)
-                            )
-                            "MESSAGES" -> Icon(
-                                imageVector = Icons.Default.Email,
-                                contentDescription = "Messages",
-                                tint = iconTint,
-                                modifier = Modifier.size(19.dp)
-                            )
-                            "BROWSER" -> WorldGlobeVectorIcon(tint = iconTint)
-                            "CUSTOM" -> Icon(
-                                imageVector = if (hasCustomApp) Icons.Default.Star else Icons.Default.Add,
-                                contentDescription = "Custom App",
-                                tint = iconTint,
-                                modifier = Modifier.size(20.dp)
-                            )
-                        }
-                    }
-
-                    Spacer(modifier = Modifier.height(4.dp))
-
-                    Text(
-                        text = slotShortLabel(slotId),
-                        color = if (isCenter) Color.White else Color.White.copy(alpha = 0.65f),
-                        fontSize = if (isCenter) 9.5.sp else 8.5.sp,
-                        fontWeight = if (isCenter) FontWeight.Bold else FontWeight.Medium,
-                        letterSpacing = 0.9.sp,
-                        maxLines = 1
-                    )
-                }
-            }
-        }
-    }
-}
-
-// --- EZRA OFFLINE CO-WORKER INTELLIGENCE HELPERS ---
-fun formatMinutesTo24h(totalMinutes: Int): String {
-    val clamped = ((totalMinutes % 1440) + 1440) % 1440
-    val h = clamped / 60
-    val m = clamped % 60
-    return String.format(Locale.ENGLISH, "%02d:%02d", h, m)
-}
-
-fun normalizeSpokenTimeTo24h(raw: String): String {
-    val clean = raw.trim().lowercase(Locale.ENGLISH)
-    val isPm = clean.contains("pm")
-    val isAm = clean.contains("am")
-    val digits = clean.replace("am", "").replace("pm", "").trim()
-    val parts = digits.split(":")
-    var h = parts.getOrNull(0)?.toIntOrNull() ?: return ""
-    val m = parts.getOrNull(1)?.toIntOrNull() ?: 0
-    if (isPm && h in 1..11) h += 12
-    else if (isAm && h == 12) h = 0
-    else if (!isAm && !isPm && h in 1..7) h += 12 // Afternoon default for "by 4" -> 16:00
-    return String.format(Locale.ENGLISH, "%02d:%02d", h.coerceIn(0, 23), m.coerceIn(0, 59))
-}
-
-fun findNextFreeTimeGap(events: List<EventItem>, nowMins: Int): Pair<Int, Int> {
-    val sorted = events.sortedBy { parseTimeToMinutes(it.startTime) }
-    var cursor = ((nowMins + 9) / 10) * 10 // Round up to next 10m boundary
-    for (ev in sorted) {
-        val s = parseTimeToMinutes(ev.startTime)
-        val e = if (ev.endTime.isNotBlank()) parseTimeToMinutes(ev.endTime) else s + 30
-        if (s - cursor >= 20) {
-            return cursor to (s - cursor)
-        }
-        if (e > cursor) cursor = e
-    }
-    return cursor to 60
-}
-
-fun detectPeakAndSlumpHours(completedTodos: List<TodoItem>): Pair<Int, Int> {
-    val buckets = completedTodos
-        .filter { it.completedAtMs > 0L }
-        .groupingBy { Instant.ofEpochMilli(it.completedAtMs).atZone(ZoneId.systemDefault()).hour }
-        .eachCount()
-    val peak = buckets.maxByOrNull { it.value }?.key ?: 10
-    val slump = buckets.minByOrNull { it.value }?.key ?: 14
-    return peak to slump
-}
-
-fun saveCategoryAppPairing(prefs: SharedPreferences, category: String, app: AppInfo) {
-    runCatching {
-        val map = JSONObject(prefs.getString("cat_app_map_v1", "{}") ?: "{}")
-        map.put(category.lowercase(Locale.ENGLISH), app.uniqueKey)
-        prefs.edit().putString("cat_app_map_v1", map.toString()).apply()
-    }
-}
-
-fun loadCategoryAppPairing(prefs: SharedPreferences, category: String): String? {
-    return runCatching {
-        val map = JSONObject(prefs.getString("cat_app_map_v1", "{}") ?: "{}")
-        val key = map.optString(category.lowercase(Locale.ENGLISH), "")
-        if (key.isNotBlank()) key else null
-    }.getOrNull()
-}
-
-
-// --- CUSTOM FULL-SCREEN EZRA COMMAND INTERFACE (ZERO GOOGLE BRANDING) ---
-@Composable
-fun EzraCommandScreen(
-    isListening: Boolean,
-    isSpeaking: Boolean,
-    rmsLevel: Float,
-    pulseScale: Float,
-    lastHeardText: String,
-    ezraReplyText: String,
-    coWorkerCard: EzraCoWorkerCardData?,
-    onToggleMic: () -> Unit,
-    onRunCommand: (String) -> Unit,
-    onExecuteActionChip: (String) -> Unit,
-    onClose: () -> Unit
-) {
-    var typedCommand by remember { mutableStateOf("") }
-    val keyboardController = LocalSoftwareKeyboardController.current
-
-    val quickCommands = remember {
-        listOf(
-            "Standup" to "standup",
-            "Slot a task" to "slot a task",
-            "Push day +30m" to "push day",
-            "Lock in 20m" to "lock in",
-            "Start timer" to "start timer",
-            "Take a break" to "take a break",
-            "Split stale task" to "split stale",
-            "Wrap up day" to "wrap up"
-        )
-    }
-
-    val waveMultipliers = remember { listOf(0.35f, 0.55f, 0.8f, 1.0f, 0.7f, 0.95f, 0.95f, 0.7f, 1.0f, 0.8f, 0.55f, 0.35f) }
-
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(Color.Black)
-            .padding(horizontal = 24.dp, vertical = 20.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.SpaceBetween
-    ) {
-        // Top Header Bar
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(top = 6.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Box(
-                    modifier = Modifier
-                        .size(8.dp)
-                        .clip(CircleShape)
-                        .background(if (isListening || isSpeaking) Color.White else Color.White.copy(alpha = 0.35f))
-                )
-                Text(
-                    text = when {
-                        isListening -> "EZRA · LISTENING"
-                        isSpeaking -> "EZRA · SPEAKING"
-                        else -> "EZRA · COMMAND"
-                    },
-                    color = Color.White,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.Bold,
-                    letterSpacing = 2.2.sp
-                )
-            }
-
-            Box(
-                contentAlignment = Alignment.Center,
-                modifier = Modifier
-                    .size(36.dp)
-                    .clip(CircleShape)
-                    .background(Color(0xFF1A1C20))
-                    .border(1.dp, Color.White.copy(alpha = 0.18f), CircleShape)
-                    .clickable(onClick = onClose)
-            ) {
-                Icon(
-                    imageVector = Icons.Default.Close,
-                    contentDescription = "Close Ezra Command Screen",
-                    tint = Color.White,
-                    modifier = Modifier.size(16.dp)
-                )
-            }
-        }
-
-        // Center Orb + Audio-Reactive Waveform + Live Transcript
-        Column(
-            horizontalAlignment = Alignment.CenterHorizontally,
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Box(
-                contentAlignment = Alignment.Center,
-                modifier = Modifier
-                    .size(116.dp)
-                    .scale(if (isListening) (1f + rmsLevel * 0.22f) else if (isSpeaking) pulseScale else 1f)
-                    .clip(CircleShape)
-                    .background(if (isListening || isSpeaking) Color.White else Color(0xFF14161A))
-                    .border(
-                        width = 1.6.dp,
-                        color = if (isListening || isSpeaking) Color.White else Color.White.copy(alpha = 0.35f),
-                        shape = CircleShape
-                    )
-                    .clickable(onClick = onToggleMic)
-            ) {
-                EzraOrbVectorIcon(
-                    tint = if (isListening || isSpeaking) Color.Black else Color.White,
-                    pulseScale = 1.85f
-                )
-            }
-
-            Spacer(modifier = Modifier.height(18.dp))
-
-            // 12-Bar Monochrome Voice Waveform
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(5.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier.height(28.dp)
-            ) {
-                waveMultipliers.forEach { mult ->
-                    val barHeight = when {
-                        isListening -> (6f + rmsLevel * 22f * mult).dp
-                        isSpeaking -> (6f + (pulseScale - 0.85f) * 48f * mult).coerceIn(5f, 24f).dp
-                        else -> 4.dp
-                    }
-                    Box(
-                        modifier = Modifier
-                            .width(3.5.dp)
-                            .height(barHeight)
-                            .clip(CircleShape)
-                            .background(if (isListening || isSpeaking) Color.White else Color.White.copy(alpha = 0.25f))
-                    )
-                }
-            }
-
-            Spacer(modifier = Modifier.height(20.dp))
-
-            // Live Spoken Transcript (User)
-            if (lastHeardText.isNotBlank()) {
-                Text(
-                    text = ""$lastHeardText"",
-                    color = Color.White,
-                    fontSize = 17.sp,
-                    fontWeight = FontWeight.Medium,
-                    textAlign = TextAlign.Center,
-                    lineHeight = 23.sp,
-                    modifier = Modifier.padding(horizontal = 8.dp)
-                )
-                Spacer(modifier = Modifier.height(10.dp))
-            } else {
-                Text(
-                    text = if (isListening) "Speak naturally..." else "Tap orb to speak or pick a command",
-                    color = Color.White.copy(alpha = 0.55f),
-                    fontSize = 14.sp,
-                    textAlign = TextAlign.Center
-                )
-                Spacer(modifier = Modifier.height(10.dp))
-            }
-
-            // Ezra Spoken Reply Box
-            if (ezraReplyText.isNotBlank() && ezraReplyText != lastHeardText && ezraReplyText != "Listening...") {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(16.dp))
-                        .background(Color(0xFF14161A))
-                        .border(1.dp, Color.White.copy(alpha = 0.18f), RoundedCornerShape(16.dp))
-                        .padding(horizontal = 14.dp, vertical = 12.dp)
-                ) {
-                    Text(
-                        text = ezraReplyText,
-                        color = Color.White.copy(alpha = 0.9f),
-                        fontSize = 12.5.sp,
-                        fontFamily = FontFamily.Monospace,
-                        lineHeight = 18.sp
-                    )
-                }
-            }
-
-            // Active Co-Worker Action Chips (if any)
-            if (coWorkerCard != null && coWorkerCard.actions.isNotEmpty()) {
-                Spacer(modifier = Modifier.height(12.dp))
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    coWorkerCard.actions.forEachIndexed { idx, chip ->
-                        Box(
-                            contentAlignment = Alignment.Center,
-                            modifier = Modifier
-                                .clip(CircleShape)
-                                .background(if (idx == 0) Color.White else Color(0xFF22252B))
-                                .border(1.dp, Color.White.copy(alpha = 0.25f), CircleShape)
-                                .clickable { onExecuteActionChip(chip.actionId) }
-                                .padding(horizontal = 14.dp, vertical = 8.dp)
-                        ) {
-                            Text(
-                                text = chip.label,
-                                color = if (idx == 0) Color.Black else Color.White,
-                                fontSize = 11.5.sp,
-                                fontWeight = FontWeight.Bold
-                            )
-                        }
-                    }
-                }
-            }
-        }
-
-        // Bottom: Quick Command Suggestions + Silent Text Input
-        Column(
-            modifier = Modifier.fillMaxWidth(),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
-        ) {
-            Text(
-                text = "QUICK COMMANDS (TAP OR SPEAK)",
-                color = Color.White.copy(alpha = 0.5f),
-                fontSize = 10.sp,
-                fontWeight = FontWeight.Bold,
-                letterSpacing = 1.2.sp
-            )
-
-            // Two horizontal rows of quick command chips
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    quickCommands.take(4).forEach { (label, cmd) ->
-                        Box(
-                            modifier = Modifier
-                                .clip(CircleShape)
-                                .background(Color(0xFF181A1E))
-                                .border(1.dp, Color.White.copy(alpha = 0.16f), CircleShape)
-                                .clickable { onRunCommand(cmd) }
-                                .padding(horizontal = 13.dp, vertical = 7.dp)
-                        ) {
-                            Text(text = label, color = Color.White, fontSize = 11.5.sp, fontWeight = FontWeight.Medium)
-                        }
-                    }
-                }
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    quickCommands.drop(4).forEach { (label, cmd) ->
-                        Box(
-                            modifier = Modifier
-                                .clip(CircleShape)
-                                .background(Color(0xFF181A1E))
-                                .border(1.dp, Color.White.copy(alpha = 0.16f), CircleShape)
-                                .clickable { onRunCommand(cmd) }
-                                .padding(horizontal = 13.dp, vertical = 7.dp)
-                        ) {
-                            Text(text = label, color = Color.White, fontSize = 11.5.sp, fontWeight = FontWeight.Medium)
-                        }
-                    }
-                }
-            }
-
-            // Silent Text Command Input
-            OutlinedTextField(
-                value = typedCommand,
-                onValueChange = { typedCommand = it },
-                placeholder = {
-                    Text(
-                        text = "Type a command (e.g. 'I need to pay bill by 4')...",
-                        color = Color.White.copy(alpha = 0.42f),
-                        fontSize = 12.sp
-                    )
-                },
-                singleLine = true,
-                shape = CircleShape,
-                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
-                keyboardActions = KeyboardActions(
-                    onSend = {
-                        val clean = typedCommand.trim()
-                        if (clean.isNotEmpty()) {
-                            typedCommand = ""
-                            keyboardController?.hide()
-                            onRunCommand(clean)
-                        }
-                    }
-                ),
-                trailingIcon = {
-                    if (typedCommand.isNotBlank()) {
-                        IconButton(
-                            onClick = {
-                                val clean = typedCommand.trim()
-                                if (clean.isNotEmpty()) {
-                                    typedCommand = ""
-                                    keyboardController?.hide()
-                                    onRunCommand(clean)
-                                }
-                            }
-                        ) {
-                            Icon(
-                                imageVector = Icons.AutoMirrored.Filled.ArrowForward,
-                                contentDescription = "Send Command",
-                                tint = Color.White,
-                                modifier = Modifier.size(18.dp)
-                            )
-                        }
-                    }
-                },
-                colors = OutlinedTextFieldDefaults.colors(
-                    focusedTextColor = Color.White,
-                    unfocusedTextColor = Color.White,
-                    focusedContainerColor = Color(0xFF14161A),
-                    unfocusedContainerColor = Color(0xFF121417),
-                    focusedBorderColor = Color.White.copy(alpha = 0.55f),
-                    unfocusedBorderColor = Color.White.copy(alpha = 0.2f),
-                    cursorColor = Color.White
-                ),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(50.dp)
-            )
-        }
-    }
-}
