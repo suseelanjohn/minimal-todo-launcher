@@ -251,6 +251,8 @@ fun LauncherScreen(
     var isEzraSpeaking by remember { mutableStateOf(false) }
     var isEzraListening by remember { mutableStateOf(false) }
     var ezraRmsLevel by remember { mutableFloatStateOf(0f) }
+    // Lazy Headless SpeechRecognizer (Created only on first Ezra tap to prevent startup/resume freezes)
+    var speechRecognizer by remember { mutableStateOf<SpeechRecognizer?>(null) }
     val recentUnlockTimestamps = remember { mutableStateListOf<Long>() }
     var lastDistractionNudgeMs by remember { mutableLongStateOf(0L) }
     var focusDurationMins by remember { mutableIntStateOf(prefs.getInt("cfg_focus_mins", 20)) }
@@ -1269,8 +1271,7 @@ fun LauncherScreen(
         }
     }
 
-    // Lazy Headless SpeechRecognizer (Created only on first Ezra tap to prevent startup/resume freezes)
-    var speechRecognizer by remember { mutableStateOf<SpeechRecognizer?>(null) }
+    // Lazy Headless SpeechRecognizer Listener
 
     DisposableEffect(speechRecognizer) {
         speechRecognizer?.setRecognitionListener(object : RecognitionListener {
